@@ -3830,7 +3830,7 @@ def test_invalid_catalog_mode_falls_back_and_audits_warning(tmp_path):
     assert loaded_config["claude"]["native_catalog_mode"] == "not-a-mode"
     assert loaded_config["_memflow_catalog_mode"] == {
         "raw": "not-a-mode",
-        "effective": "hidden_or_minimized",
+        "effective": "visible",
         "warnings": ["invalid_native_catalog_mode"],
     }
 
@@ -3844,9 +3844,9 @@ def test_invalid_catalog_mode_falls_back_and_audits_warning(tmp_path):
     context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
     assert "catalog_mode=" not in context
     audit = _audit_rows(tmp_path / "hook-audit.jsonl")[0]
-    assert audit["native_catalog_mode"] == "hidden_or_minimized"
+    assert audit["native_catalog_mode"] == "visible"
     assert audit["native_catalog_mode_raw"] == "not-a-mode"
-    assert audit["native_catalog_mode_effective"] == "hidden_or_minimized"
+    assert audit["native_catalog_mode_effective"] == "visible"
     assert "invalid_native_catalog_mode" in audit["warnings"]
 
 
@@ -3863,7 +3863,7 @@ def test_non_object_claude_config_falls_back_without_fail_open(tmp_path):
     assert output
     audit = _audit_rows(tmp_path / "hook-audit.jsonl")[0]
     assert audit["status"] == "injected"
-    assert audit["native_catalog_mode"] == "hidden_or_minimized"
+    assert audit["native_catalog_mode"] == "visible"
     assert "invalid_claude_config" in audit["warnings"]
 
 
