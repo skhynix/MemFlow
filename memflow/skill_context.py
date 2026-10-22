@@ -15,6 +15,7 @@ from typing import Any
 from xml.sax.saxutils import escape
 
 from memflow.models import SearchResult, SkillRecord
+from memflow.plugin_project import READ_SKILL_TOOL_NAME
 from memflow.skills import indexed_skill_render_parts
 
 _ACTIVATION_FORMAT = "selected_skills_xml_v1.activation_v1"
@@ -30,7 +31,7 @@ _RETRIEVED_SKILLS_OPENING = (
     "<retrieved_skills>\n"
     "  <usage>\n"
     "    Call the MemFlow MCP read_skill tool "
-    "(mcp__memflow__read_skill in Claude Code) with the skill_id shown in "
+    f"({READ_SKILL_TOOL_NAME} in Claude Code) with the skill_id shown in "
     "each entry.\n"
     '    For trust_mode="instruction", read the complete stored SKILL.md '
     "before applying the skill.\n"

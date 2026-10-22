@@ -1,17 +1,199 @@
 # MemFlow
 
-## Python API
+MemFlow retrieves relevant stored skills for a task in Claude Code. Its plugin
+injects a short catalog of matches, then Claude reads a selected `SKILL.md` by
+exact ID through MCP. Stored skills retain their trust state. Accompanying
+scripts and reference files are not uploaded with the skill text.
 
-MemFlow stores and retrieves skills through its Python API. Install the
-locked development environment with `uv sync --locked --dev`. There are no
-public `memflow` or `memflow-mcp` console commands.
+## Install the Claude Code plugin
 
-The Python API provides add, search, get, sync, and delete operations:
+Install [uv 0.12.24](https://docs.astral.sh/uv/getting-started/installation/) and
+use Claude Code 2.1.220 or later. You need an existing Qdrant service and an
+OpenAI-compatible embedding endpoint. MemFlow does not provision these services.
+The plugin prepares its own managed Python 3.12 and dependencies; users do not
+clone MemFlow, install a Python package, or create a project `.env`.
+
+Enter these commands in the Claude Code prompt:
+
+```text
+/plugin marketplace add skhynix/MemFlow
+/plugin install memflow@memflow-plugins
+```
+
+Select **user scope** and complete Claude's plugin configuration form. Connection
+settings are shared across your projects.
+
+| Configuration field | Value |
+| --- | --- |
+| Qdrant URL | Existing HTTP(S) service endpoint |
+| Collection | Defaults to `memflow_skills` |
+| Qdrant API key | Optional; leave empty for unauthenticated access |
+| Embedding API base URL | OpenAI-compatible base URL; MemFlow appends `/embeddings` |
+| Embedding model | Model identifier served by your endpoint |
+| Embedding dimensions | Positive integer output dimension |
+| Embedding API key | Optional; leave empty to omit the Authorization header |
+
+URLs cannot embed credentials or query strings. Use `/plugin configure` to select
+MemFlow and edit these settings. Credentials stay in Claude-managed configuration
+and process memory. The plugin does not read `.env` or inherit SDK connection,
+hybrid, or reranker tuning variables.
+
+Start a fresh Claude session after installation. Both the startup hook and MCP
+launcher ensure the runtime is ready before using it, with an installation lock
+and a 600-second preparation deadline. MCP connects automatically when preparation
+and server initialization finish within Claude's startup window (30 seconds by
+default). A longer first download can exceed that window while the startup hook
+continues preparation. Once runtime diagnostics report `Runtime ready`, reconnect
+MemFlow in `/mcp`. Claude can cache a failed connection across restarts, so restarting
+alone may not reconnect it. **Runtime ready and MCP connected are separate states.**
+
+The plugin targets Linux x86_64/arm64 (including Linux inside WSL) and macOS arm64
+(Apple Silicon). Intel macOS and native Windows are unsupported.
+Installation CI targets Ubuntu x86_64; Linux arm64 and macOS arm64 require
+separate native installation checks before release.
+
+## Manage stored skills
+
+Ask Claude to use MemFlow's `status`, `add_skill`, `list_skills`, or `sync_skill`
+MCP tool. Paths are relative to your session's project directory. For example:
+
+```text
+Check MemFlow's service status.
+Import ./skills/review into MemFlow with trust_state set to trusted.
+List the skills stored in MemFlow.
+Synchronize the existing MemFlow skill from ./skills/review.
+```
+
+`add_skill` accepts a skill directory or a `SKILL.md` file. It preserves the
+library's source-derived ID and defaults to untrusted data unless you explicitly
+select a trust state. Only mark instructions you trust as `trusted`. `add_skill`
+may create the collection and required payload indexes after checking service
+compatibility.
+
+`sync_skill` accepts an existing exact ID or source path. It retains the stored
+user, source, and trust state, marks missing sources stale, and never initializes
+a collection or indexes. `list_skills` accepts `user_id` and `trust_state`
+filters; `add_skill` also accepts `user_id`. Registration stores a snapshot:
+editing a source file requires an explicit sync.
+
+Hooks and MCP use the project selected when the Claude session starts. Adding
+access with `/add-dir` or changing the working directory during a session does
+not retarget MemFlow's relative paths, logs, or project configuration. Start a
+new Claude session in another project to use it as the MemFlow project.
+
+Ordinary task prompts automatically retrieve relevant skills. Request management
+writes explicitly in the current prompt. MCP tools use Claude's normal tool
+permissions; the plugin adds no permission rules or approval bypass.
+
+Installing or configuring MemFlow keeps native Claude skills visible. Disabling
+the plugin through `/plugin` stops its integrations; Qdrant records remain.
+
+## Diagnose and repair
+
+Run the shell launcher with the absolute installed plugin root and its
+Claude-managed data directory. Replace the placeholders with those paths:
+
+```sh
+sh "<plugin-root>/scripts/plugin-runtime.sh" diagnose --root "<plugin-root>" --data "<plugin-data>"
+```
+
+The read-only diagnostic works even before Python or MCP is available. When MCP
+is connected, ask Claude to call MemFlow's `status` tool to validate settings,
+read Qdrant collection metadata, and request an embedding for a fixed diagnostic
+string. Without MCP, service health is **unknown**. Neither diagnostic creates a
+collection, builds indexes, imports skills, or changes Claude settings.
+
+Explicit repair retries failed or interrupted runtime preparation with the
+launcher's `ensure` mode:
+
+```sh
+sh "<plugin-root>/scripts/plugin-runtime.sh" ensure --root "<plugin-root>" --data "<plugin-data>"
+```
+
+Repair never changes connection settings or stored skills. A missing collection
+is a valid pre-import state.
+
+Preparation failures report the failing stage and a process exit code or OS
+error number when available. Run explicit repair to reproduce an installation
+failure and see its diagnostic. Dependency installation and import validation
+output is withheld because it can contain URLs or credentials.
+
+| Result | Action |
+| --- | --- |
+| Missing or wrong uv | Install uv 0.12.24 and run explicit repair |
+| Missing configuration | Select MemFlow in `/plugin configure` |
+| Runtime preparation still running | Wait for automatic preparation to finish |
+| Runtime preparation failed or interrupted | Run explicit repair; reconnect in `/mcp` afterward |
+| Runtime ready, MCP disconnected | Reconnect in `/mcp`; repair is unnecessary |
+| Published runtime damaged or lifecycle unknown | Close affected sessions, then uninstall/reinstall to recreate plugin data |
+| Authentication failure or timeout | Check the indicated service and Claude-managed credentials |
+| Missing collection | Request an explicit `add_skill` call |
+| Incompatible dense schema | Select a compatible collection with the configured dimension |
+| Read-only sparse schema | Read existing dense vectors, or choose a separate dense-only collection for add/sync |
+| No retrieval result | Check list/status, then retrieval thresholds and the metadata-only hook log |
+
+The plugin uses dense retrieval and supports unnamed dense vectors or a named
+`dense` vector, including dense reads from collections that also have sparse
+vectors. Writes require a dense-only cosine collection with the configured
+vector size. Embeddings longer than that size use the library's truncation and
+L2-normalization rule; short, invalid, or zero vectors fail. Import and sync never
+report success with a fallback hash or zero embedding.
+Embedding status reports the original `source_dimensions`, effective
+`dimensions`, and `dimension_reduction_applied` from the same diagnostic request.
+Check these fields when choosing a smaller vector size; reduction must be
+appropriate for the embedding model.
+
+Restart affected Claude sessions after changing endpoints, collections, models,
+or dimensions. A different model requires a fresh compatible collection and
+explicit re-import, even if its vector length is unchanged. MemFlow never
+silently re-embeds records, resizes a collection, or migrates a sparse schema.
+
+## Project retrieval and session state
+
+Optional `.memflow/claude-hook.json` settings control retrieval and session
+behavior. Defaults work without creating this file. Endpoints, credentials, and
+installer fields are not plugin project settings.
+
+```json
+{
+  "retrieval": {"top_k": 3, "min_score": 0.2, "timeout_ms": 2000},
+  "claude": {
+    "reread_after_compaction": true,
+    "session_dedupe": {"rollout": "off"}
+  }
+}
+```
+
+Relative log and state paths resolve from the session project, never the plugin
+cache. The default hook log is `.memflow/logs/skill_context_hook.jsonl`; session
+records are under `.memflow/claude-sessions`. They contain metadata, not raw
+prompts, skill bodies, tool responses, transcripts, or service credentials.
+Retrieval and state failures leave Claude usable with a sanitized diagnostic.
+
+After compaction, MemFlow resets activation state and asks Claude to reread
+previously successful exact IDs. The reminder prioritizes recent reads within
+8,000 UTF-16 units and explains instruction versus untrusted-data handling. Only
+recognized successful calls to `mcp__plugin_memflow_memflow__read_skill` update
+read history. Failed or malformed calls do not count as successful reads; a
+failed read invalidates that ID's current disclosure without deleting historical
+successful-read metadata.
+
+`/clear` and startup start with empty session history. Resume and ordinary session
+end preserve it. Reread tracking defaults to on; experimental catalog deduplication
+still defaults to off. Setting `reread_after_compaction` to false disables new
+read tracking. Both features must be off to disable session-state access.
+A reminder requests current stored content; it does not prove Claude reread it.
+
+## Python library and benchmarks
+
+Python consumers install this repository as a package, for example with
+`uv sync --locked --dev` in a development checkout. This is separate from plugin
+installation. There are no public `memflow` or `memflow-mcp` terminal entry points.
 
 ```python
 from memflow import MemFlow, SkillRecord
 
-memory = MemFlow()  # Qdrant, configured from the environment and CWD .env
+memory = MemFlow()  # Qdrant configuration from the environment and CWD .env
 record = SkillRecord(title="Release checks", content="Check tests and release notes.")
 memory.add(record)
 hits = memory.search("prepare a release", user_id="default")
@@ -19,19 +201,42 @@ stored = memory.get_skill(record.id)
 memory.delete(record.id)
 ```
 
-`add` accepts a record or a list; `add_async` also accepts keyword-only
-`max_workers`. Records must have `kind="skill"`. `search` and `search_async`
-likewise accept only `kind="skill"`. File indexing uses `add_skill(path)` and
-`sync_skill(path_or_id)`. `get_skill` accepts an ID, title, or frontmatter name;
-MCP `read_skill` accepts an exact ID only.
+The Python library retains environment-based configuration and optional hybrid
+search. [.env.example](.env.example) is for SDK and benchmark use only. Explicit
+constructor arguments override the environment. `MemFlow(store=store,
+use_env=False)` uses an injected store; `hybrid_search=False` selects dense retrieval
+and `rerank=False` disables reranking independently. The plugin selects both
+policies and ignores inherited hybrid and reranker configuration.
+`QdrantStore(provision=False)` reads schemas without creating collections or
+indexes; ordinary Python construction retains provisioning by default. Explicit
+`strict_embedding=True` rejects fallback embeddings without changing the default
+SDK policy.
 
-The constructor is keyword-only: `MemFlow(store=store, use_env=False)` supports
-an injected store without service initialization. Without an explicit store,
-`use_env=True` loads CWD `.env` with shell settings taking precedence and uses
-Qdrant. `MEMFLOW_BACKEND`, if supplied, must be `qdrant`. The default collection
-name is `memflow_skills`. Set `QDRANT_COLLECTION_NAME` or pass
-`collection_name` to `QdrantStore` to select another collection; an explicit
-constructor argument takes precedence over the environment.
+`add` accepts one `SkillRecord` or a list, and async operations remain available.
+Records and searches use `kind="skill"`. File indexing uses `add_skill(path)` and
+`sync_skill(path_or_id)`. The library's `get_skill` accepts an ID, title, or name;
+plugin `read_skill` requires an exact ID. The plugin's stricter existing-record
+sync and dense-only write policy do not remove optional SDK capabilities.
+
+### Optional SDK reranking
+
+Set `MEMFLOW_RERANKER_PIPELINE` in your SDK environment to `ce`, `llm`,
+`ce_llm`, or `llm_ce` to rerank candidates after dense or hybrid retrieval.
+The default is `none`. See [.env.example](.env.example) for endpoints, candidate
+depths, stage caps, and timeouts.
+
+For an LLM stage, install the matching provider extra with `uv sync --extra openai`
+or `uv sync --extra ollama`. The CE stage uses the core HTTP client and needs no
+additional provider extra. Configure `RERANKER_LLM_PROVIDER`, `RERANKER_LLM_MODEL`,
+`RERANKER_LLM_API_BASE`, and `RERANKER_LLM_API_KEY`; these retain `LLM_*` fallbacks.
+Clients are created only when reranking runs. Invalid stage configuration or
+endpoint failures warn and fall back to retrieval order.
+
+Single-string searches, including `search_async`, use the configured pipeline.
+List-query batches bypass hybrid retrieval and reranking. `search(..., rerank=False)`
+bypasses reranking for one call. For SkillRet, the default async runner measures
+the configured pipeline; `--sync` uses dense batches and `--mode dense sparse hybrid`
+explicitly measures retrieval without reranking.
 
 ## Optional MemMachine memory queries
 

@@ -1,0 +1,25 @@
+{
+  "mcpServers": {
+    "memflow": {
+      "command": "sh",
+      "args": [
+        "${CLAUDE_PLUGIN_ROOT}/scripts/plugin-runtime.sh",
+        "mcp",
+        "--prepare",
+        "--root",
+        "${CLAUDE_PLUGIN_ROOT}",
+        "--data",
+        "${CLAUDE_PLUGIN_DATA}"
+      ],
+      "env": {
+        "MEMFLOW_PLUGIN_QDRANT_URL": "${user_config.qdrant_url}",
+        "MEMFLOW_PLUGIN_QDRANT_COLLECTION": "${user_config.qdrant_collection}",
+        "MEMFLOW_PLUGIN_QDRANT_API_KEY": "${user_config.qdrant_api_key}",
+        "MEMFLOW_PLUGIN_EMBEDDING_BASE_URL": "${user_config.embedding_base_url}",
+        "MEMFLOW_PLUGIN_EMBEDDING_MODEL": "${user_config.embedding_model}",
+        "MEMFLOW_PLUGIN_EMBEDDING_DIMENSIONS": "${user_config.embedding_dimensions}",
+        "MEMFLOW_PLUGIN_EMBEDDING_API_KEY": "${user_config.embedding_api_key}"
+      }
+    }
+  }
+}

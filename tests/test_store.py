@@ -867,6 +867,7 @@ class TestQdrantStoreHybrid:
         store._sparse_enabled = False
         # User wants hybrid but the collection predates sparse support.
         store._create_with_sparse = True
+        store._provision = True
         store._base_url = "http://localhost:6333"
         store._api_key = None
         from qdrant_client import models
@@ -928,6 +929,7 @@ class TestQdrantStoreHybrid:
         store._named_schema = False
         store._sparse_enabled = False
         store._create_with_sparse = True
+        store._provision = True
         store._base_url = "http://localhost:6333"
         store._api_key = None
         client = MagicMock()

@@ -8,7 +8,7 @@
     "level": "high"
   },
   "hook_event_name": "PostToolUse",
-  "tool_name": "mcp__memflow__read_skill",
+  "tool_name": "mcp__plugin_memflow_memflow__read_skill",
   "tool_input": {
     "skill_id": "skill:probe"
   },

@@ -23,6 +23,9 @@ jobs:
       - name: Install dependencies
         run: uv sync --locked --dev
 
+      - name: Check plugin runtime identity
+        run: uv run python scripts/plugin-bootstrap.py check-identity --root .
+
       - name: Run ruff
         run: uv run ruff check .
 
@@ -31,3 +34,16 @@ jobs:
 
       - name: Run tests
         run: uv run pytest -q
+
+  plugin-install:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - name: Check cold and warm plugin installation
+        run: >-
+          uv run --isolated --no-project --no-config --no-env-file
+          --managed-python --python 3.12 python scripts/check-plugin-install.py
+      - name: Check plugin manifests and invocation contracts
+        run: uv run --locked pytest -q tests/test_plugin_package.py

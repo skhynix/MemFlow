@@ -158,7 +158,14 @@ def _load_env_file(env_path: str | None = None) -> None:
 class MemFlow:
     """Manage skills with an explicit store or environment-configured Qdrant."""
 
-    def __init__(self, *, store: BaseStore | None = None, use_env: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        store: BaseStore | None = None,
+        use_env: bool = True,
+        hybrid_search: bool | None = None,
+        rerank: bool = True,
+    ) -> None:
         if use_env:
             _load_env_file()
         if store is None:
@@ -177,32 +184,48 @@ class MemFlow:
         #   HYBRID_RRF_TOP_K — RRF fusion output. 100 is plenty online: the
         #   fusion ranking is limit-independent, so this only bounds how many
         #   results (payloads) come back before truncation to top_k.
-        self._hybrid_search_enabled = env_flag("MEMFLOW_HYBRID_SEARCH_ENABLED")
-        self._hybrid_sparse_search_top_k = _env_int(
-            "MEMFLOW_HYBRID_SPARSE_SEARCH_TOP_K", 200, minimum=1
+        self._hybrid_search_enabled = (
+            env_flag("MEMFLOW_HYBRID_SEARCH_ENABLED")
+            if hybrid_search is None
+            else hybrid_search
         )
-        self._hybrid_dense_search_top_k = _env_int(
-            "MEMFLOW_HYBRID_DENSE_SEARCH_TOP_K", 200, minimum=1
-        )
-        self._hybrid_rrf_top_k = _env_int("MEMFLOW_HYBRID_RRF_TOP_K", 100, minimum=1)
-        self._hybrid_rrf_weights = os.getenv("MEMFLOW_HYBRID_RRF_WEIGHTS", "0.6,0.4")
-        self._hybrid_rrf_k = _env_int("MEMFLOW_HYBRID_RRF_K", 60, minimum=1)
-        # Parsed once; falls back with a warning on malformed input.
-        self._hybrid_rrf_weights_parsed = self._parse_rrf_weights()
+        # An explicit dense policy must not parse unrelated inherited tuning.
+        if hybrid_search is not False:
+            self._hybrid_sparse_search_top_k = _env_int(
+                "MEMFLOW_HYBRID_SPARSE_SEARCH_TOP_K", 200, minimum=1
+            )
+            self._hybrid_dense_search_top_k = _env_int(
+                "MEMFLOW_HYBRID_DENSE_SEARCH_TOP_K", 200, minimum=1
+            )
+            self._hybrid_rrf_top_k = _env_int(
+                "MEMFLOW_HYBRID_RRF_TOP_K", 100, minimum=1
+            )
+            self._hybrid_rrf_weights = os.getenv(
+                "MEMFLOW_HYBRID_RRF_WEIGHTS", "0.6,0.4"
+            )
+            self._hybrid_rrf_k = _env_int("MEMFLOW_HYBRID_RRF_K", 60, minimum=1)
+            # Parsed once; falls back with a warning on malformed input.
+            self._hybrid_rrf_weights_parsed = self._parse_rrf_weights()
         # Reranker config (search-method agnostic; reranks candidates from any path).
         # Order mirrors .env / .env.example: PIPELINE → FETCH_TOP_K → SCOPE → DOC_CAP
         # (SCOPE is optional — code defaults per stage; DOC_CAP and TIMEOUT live
         # in reranker.py, read lazily) → CE_TOP_K → LLM_TOP_K.
-        self._reranker_pipeline = os.getenv("MEMFLOW_RERANKER_PIPELINE", "none")
-        self._reranker_fetch_top_k = _env_int(
-            "MEMFLOW_RERANKER_FETCH_TOP_K", 100, minimum=1
-        )
-        # "" = no global override; each rerank stage falls back to its own
-        # default scope (CE=full, LLM=meta — the per-stage SkillRet optima).
-        self._reranker_scope = os.getenv("MEMFLOW_RERANKER_SCOPE", "")
-        # 0 is valid and means "no stage cap" (passed through as None below).
-        self._reranker_ce_top_k = _env_int("MEMFLOW_RERANKER_CE_TOP_K", 10, minimum=0)
-        self._reranker_llm_top_k = _env_int("MEMFLOW_RERANKER_LLM_TOP_K", 10, minimum=0)
+        self._reranker_pipeline = "none"
+        if rerank:
+            self._reranker_pipeline = os.getenv("MEMFLOW_RERANKER_PIPELINE", "none")
+            self._reranker_fetch_top_k = _env_int(
+                "MEMFLOW_RERANKER_FETCH_TOP_K", 100, minimum=1
+            )
+            # "" = no global override; each rerank stage falls back to its own
+            # default scope (CE=full, LLM=meta — the per-stage SkillRet optima).
+            self._reranker_scope = os.getenv("MEMFLOW_RERANKER_SCOPE", "")
+            # 0 is valid and means "no stage cap" (passed through as None below).
+            self._reranker_ce_top_k = _env_int(
+                "MEMFLOW_RERANKER_CE_TOP_K", 10, minimum=0
+            )
+            self._reranker_llm_top_k = _env_int(
+                "MEMFLOW_RERANKER_LLM_TOP_K", 10, minimum=0
+            )
         self._rerank_pipeline_obj: Any = None
         # Guards lazy construction in _get_rerank_pipeline (search is called
         # from multiple threads under concurrent serving/benchmark load).
@@ -310,6 +333,7 @@ class MemFlow:
                 source=source,
                 trust_state=trust_state,
             )
+            record.id = existing.id
             record.created_at = existing.created_at
         else:
             record = load_skill(path)
