@@ -223,12 +223,12 @@ def test_invalid_source_is_rejected_before_service_mutations(management):
 
 def test_mutation_tool_annotations_do_not_claim_read_only_or_idempotent():
     tools = {tool.name: tool for tool in asyncio.run(mcp.server.list_tools())}
-    for name in ("add_skill", "sync_skill"):
+    for name in ("add_skill", "sync_skill", "catalog_apply", "catalog_restore"):
         assert tools[name].annotations.readOnlyHint is False
         assert tools[name].annotations.destructiveHint is True
         assert tools[name].annotations.idempotentHint is False
         assert "explicit current user request" in tools[name].description
-    for name in ("status", "list_skills", "read_skill"):
+    for name in ("status", "list_skills", "read_skill", "catalog_status"):
         assert tools[name].annotations.readOnlyHint is True
 
 
@@ -372,3 +372,20 @@ def test_unknown_project_refuses_mutation_target():
         session_project(environ={})
     with pytest.raises(ValueError, match="unknown"):
         session_project(environ={"CLAUDE_PROJECT_DIR": "relative"})
+
+
+def test_catalog_status_does_not_initialize_services(tmp_path, monkeypatch):
+    monkeypatch.setenv("MEMFLOW_PLUGIN_INITIAL_CWD", str(tmp_path))
+    monkeypatch.delenv("CLAUDE_PROJECT_DIR", raising=False)
+    monkeypatch.setattr(
+        mcp, "_get_manager", MagicMock(side_effect=AssertionError("service"))
+    )
+    monkeypatch.setattr(
+        mcp.PluginSettings,
+        "from_environment",
+        MagicMock(side_effect=AssertionError("settings")),
+    )
+    assert mcp.catalog_status()["settings_path"] == str(
+        tmp_path / ".claude/settings.local.json"
+    )
+    assert not (tmp_path / ".memflow").exists()

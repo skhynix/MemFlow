@@ -214,6 +214,40 @@ def sync_skill(path_or_id: str) -> dict[str, Any]:
         manager.store._client.close()
 
 
+@server.tool(annotations=READ_ONLY, structured_output=True)
+def catalog_status() -> dict[str, Any]:
+    """Inspect native catalog visibility, shared settings scope, and recovery evidence."""
+    from memflow.plugin_catalog import catalog_status as inspect_catalog
+
+    return inspect_catalog(session_project())
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def catalog_apply(mode: str, scope: str) -> dict[str, Any]:
+    """Minimize or disable native skills only on an explicit current user request.
+
+    Require repository scope for shared main/linked-worktree settings or directory
+    scope outside Git. Preserve user overrides and retain recovery evidence.
+    """
+    from memflow.plugin_catalog import change_catalog
+
+    if mode not in {"minimize", "disable"}:
+        raise ValueError("Choose minimize or disable explicitly.")
+    return change_catalog(session_project(), mode=mode, scope=scope)
+
+
+@server.tool(annotations=WRITE, structured_output=True)
+def catalog_restore(scope: str) -> dict[str, Any]:
+    """Restore unchanged owned settings only on an explicit current user request.
+
+    Use the retained per-key journal, including after plugin reinstall. Preserve
+    external conflicts and never restore an entire settings snapshot.
+    """
+    from memflow.plugin_catalog import change_catalog
+
+    return change_catalog(session_project(), mode="restore", scope=scope)
+
+
 def main() -> None:
     """Run the MemFlow MCP server over stdio."""
     global _manager

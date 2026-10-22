@@ -168,6 +168,9 @@ def check_mcp(launcher, paths, project, env, *, timeout):
             "sync_skill",
             "list_skills",
             "status",
+            "catalog_status",
+            "catalog_apply",
+            "catalog_restore",
         }
         status = rpc(
             process,

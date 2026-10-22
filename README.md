@@ -184,6 +184,66 @@ still defaults to off. Setting `reread_after_compaction` to false disables new
 read tracking. Both features must be off to disable session-state access.
 A reminder requests current stored content; it does not prove Claude reread it.
 
+## Optional native catalog control
+
+Ask Claude to call MemFlow's read-only `catalog_status` MCP tool to inspect
+native skill visibility. Request mutations explicitly with a mode and scope:
+
+```text
+catalog_status()
+catalog_apply(mode="minimize", scope="repository")
+catalog_apply(mode="disable", scope="repository")
+catalog_restore(scope="repository")
+```
+
+For a non-Git project use `scope="directory"`. In Git repositories, local settings
+are shared through `<main-checkout>/.claude/settings.local.json`. Restrictions
+therefore affect the main checkout and linked worktrees. Discovery uses native
+skills in the current checkout and Claude's effective configuration directory,
+including `CLAUDE_CONFIG_DIR`. Name-based overrides can affect matching skills in
+other worktrees. Plugin skills and dynamically loaded skills are not exhaustively
+covered by native discovery.
+
+Git must be on Claude's PATH even for directory scope: MemFlow checks whether
+the directory belongs to a repository before choosing the settings target.
+Git 2.34 is supported. Older Git's line-delimited worktree output is checked
+against repository metadata before choosing the settings root; ambiguous paths
+are refused. Git 2.36 or newer supports paths containing line breaks.
+If Git reports dubious ownership, verify the checkout owner and trust before
+configuring `safe.directory` for that checkout. MemFlow does not change Git trust
+settings or fall back to directory scope when repository verification fails.
+
+Minimize makes discovered native skills user-invocable only; disable turns them
+off. Both request bundled skills to be disabled. Existing per-skill user overrides
+and user-edited owned values are preserved and reported as conflicts. Unsupported
+Git layouts, missing main checkouts, home-root repositories, ownership exceptions,
+symlinked state/settings paths, invalid settings, and wrong scopes refuse writes.
+
+Restore undoes only unchanged MemFlow-owned keys, using each key's original
+presence and value. If a key is already back at its original presence/value and
+has no unresolved pending operation, restore releases its ownership record
+without rewriting the setting. Other user changes remain conflicts.
+It does not force all skills visible. The journal at
+`<effective-settings-root>/.memflow/claude-catalog-state.json` survives plugin
+removal. **Restore before uninstall**, or reinstall and restore afterward.
+Uninstall does not restore native catalog settings.
+
+For manual recovery, inspect the journal's canonical `target`, then compare each
+`owned` key's `committed` presence/value with the current setting. Revert only
+unchanged entries to `baseline`, deleting the key if its baseline was absent.
+`bundled` means `disableBundledSkills`; `skill:<name>` means that one entry under
+`skillOverrides`. A pending entry records `before`, `after`, and `baseline`:
+matching before is unapplied, matching after is applied, and any other value is
+an external conflict to preserve. Keep unresolved evidence and the journal until
+recovery is complete. Never replace a whole settings file from an old snapshot.
+Malformed, missing, unsupported-version, or wrong-target journals cannot establish
+ownership and require manual investigation.
+
+MemFlow writers share an OS lock and recover pending writes per key. A byte
+comparison detects many external edits before atomic replacement. It cannot
+eliminate the final check/replace race with other programs or identify an external
+edit that writes exactly the same value.
+
 ## Python library and benchmarks
 
 Python consumers install this repository as a package, for example with

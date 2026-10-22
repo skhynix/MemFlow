@@ -26,7 +26,7 @@ PYTHON_SELECTOR = "3.12"
 EXTRAS: tuple[str, ...] = ()
 RECOVERY = (
     "Close affected Claude sessions, then uninstall/reinstall MemFlow to recreate "
-    "plugin data."
+    "plugin data. Retained catalog journals remain available."
 )
 
 

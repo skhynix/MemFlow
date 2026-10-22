@@ -818,6 +818,8 @@ def run_hook(
             config_path = project_root / Path(config_path).expanduser()
         config = load_hook_config(config_path)
         if project_root is not None:
+            from memflow.plugin_catalog import native_catalog_mode
+
             for section in ("memflow", "claude", "logging"):
                 if not isinstance(config[section], dict):
                     print(
@@ -835,10 +837,12 @@ def run_hook(
             logging["record_skill_body"] = False
             if logging.get("path"):
                 logging["path"] = str(project_root / Path(logging["path"]).expanduser())
-            config["claude"]["native_catalog_mode"] = "visible"
+            # Only retained ownership evidence may establish a restricted catalog.
+            mode = native_catalog_mode(project_root)
+            config["claude"]["native_catalog_mode"] = mode
             config["_memflow_catalog_mode"] = {
-                "raw": "visible",
-                "effective": "visible",
+                "raw": mode,
+                "effective": mode,
                 "warnings": [],
             }
     except Exception:

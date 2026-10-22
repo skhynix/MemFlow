@@ -108,6 +108,9 @@ def test_server_exposes_read_and_explicit_management_tools():
         "list_skills",
         "add_skill",
         "sync_skill",
+        "catalog_status",
+        "catalog_apply",
+        "catalog_restore",
     }
     assert tools[0].annotations is not None
     assert tools[0].annotations.readOnlyHint is True
