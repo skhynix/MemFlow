@@ -33,7 +33,7 @@ def rpc(process, message, timeout=10):
     raise RuntimeError("MCP response timed out")
 
 
-def check(root: Path, *, cold_delay: int) -> dict:
+def check(root: Path, *, cold_delay: int, system_certs: bool = False) -> dict:
     uv = shutil.which("uv")
     if uv is None:
         raise RuntimeError("uv 0.12.24 is required")
@@ -89,12 +89,20 @@ def check(root: Path, *, cold_delay: int) -> dict:
             "HOME": str(base / "home"),
             "MEMFLOW_BACKEND": "obsolete",
             "VECTOR_EMBEDDING_API_KEY": "must-not-inherit",
+            "UV_SYSTEM_CERTS": "false" if system_certs else "true",
+            "UV_NATIVE_TLS": "true",
         }
         launcher = ["/bin/sh", str(source / "scripts/plugin-runtime.sh")]
         paths = ["--root", str(source), "--data", str(data)]
         try:
             # Start both entrypoints against empty data, as Claude does. Send
             # initialize while installation is in progress; no repair runs first.
+            env["MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS"] = (
+                "true" if system_certs else "false"
+            )
+            env["CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS"] = env[
+                "MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS"
+            ]
             startup = subprocess.Popen(
                 [*launcher, "hook", "--event", "startup", *paths],
                 env=env,
@@ -107,6 +115,8 @@ def check(root: Path, *, cold_delay: int) -> dict:
                 for cold in (True, False):
                     if not cold:
                         wrapper.unlink()  # Warm MCP must not need uv.
+                        env.pop("MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS")
+                        env.pop("CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS")
                     check_mcp(
                         launcher, paths, project, env, timeout=610 if cold else 10
                     )
@@ -194,12 +204,14 @@ if __name__ == "__main__":
         "--root", type=Path, default=Path(__file__).resolve().parents[1]
     )
     parser.add_argument("--cold-delay", type=int, default=31)
+    parser.add_argument("--system-certs", action="store_true")
     args = parser.parse_args()
     print(
         json.dumps(
             check(
                 args.root.resolve(),
                 cold_delay=args.cold_delay,
+                system_certs=args.system_certs,
             ),
             indent=2,
         )

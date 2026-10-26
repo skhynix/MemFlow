@@ -25,6 +25,7 @@ settings are shared across your projects.
 
 | Configuration field | Value |
 | --- | --- |
+| Use system certificates during installation | Defaults to off. Enable for runtime downloads through a corporate CA trusted by the operating system |
 | Qdrant URL | Existing HTTP(S) service endpoint |
 | Collection | Defaults to `memflow_skills` |
 | Qdrant API key | Optional; leave empty for unauthenticated access |
@@ -46,6 +47,20 @@ default). A longer first download can exceed that window while the startup hook
 continues preparation. Once `/memflow:status` reports `Runtime ready`, reconnect
 MemFlow in `/mcp`. Claude can cache a failed connection across restarts, so restarting
 alone may not reconnect it. **Runtime ready and MCP connected are separate states.**
+
+If your network uses a corporate certificate authority already trusted by the
+operating system, enable **Use system certificates during installation** in
+MemFlow's `/plugin configure` form. Then start a fresh session with the ordinary
+`claude` command. The saved choice covers Python downloads and dependency
+installation during first setup, updates that need a new runtime, and explicit
+`/memflow:status --repair`. A prepared runtime needs no download settings.
+
+The option defaults to off, retaining uv's bundled certificate roots. When on,
+certificate verification remains enabled and uses the operating system's trust
+store. Shell `UV_*` settings do not override the saved choice. In WSL, the CA
+must be trusted inside Linux. This setting does not install a CA, configure
+proxy credentials, or change TLS for the Qdrant and embedding clients. See
+[uv certificate configuration](https://docs.astral.sh/uv/concepts/authentication/certificates/).
 
 The plugin targets Linux x86_64/arm64 (including Linux inside WSL) and macOS arm64
 (Apple Silicon). Intel macOS and native Windows are unsupported.

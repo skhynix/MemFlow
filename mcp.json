@@ -12,6 +12,7 @@
         "${CLAUDE_PLUGIN_DATA}"
       ],
       "env": {
+        "MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS": "${user_config.install_system_certs}",
         "MEMFLOW_PLUGIN_QDRANT_URL": "${user_config.qdrant_url}",
         "MEMFLOW_PLUGIN_QDRANT_COLLECTION": "${user_config.qdrant_collection}",
         "MEMFLOW_PLUGIN_QDRANT_API_KEY": "${user_config.qdrant_api_key}",

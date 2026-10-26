@@ -10,15 +10,17 @@ root=${CLAUDE_PLUGIN_ROOT:-}
 data=${CLAUDE_PLUGIN_DATA:-}
 event=
 prepare_runtime=false
+system_certs=${CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS:-${MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS:-false}}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --prepare) prepare_runtime=true; shift ;;
-        --root|--data|--event)
+        --root|--data|--event|--system-certs)
             [ "$#" -ge 2 ] || exit 2
             case "$1" in
                 --root) root=$2 ;;
                 --data) data=$2 ;;
                 --event) event=$2 ;;
+                --system-certs) system_certs=$2 ;;
             esac
             shift 2 ;;
         *) printf '%s\n' 'Unsupported runtime argument.' >&2; exit 2 ;;
@@ -60,6 +62,10 @@ prepare() {
     if ready 2>/dev/null; then
         return 0
     fi
+    case "$system_certs" in true|false) ;; *)
+        printf '%s\n' 'The installation certificate option must be true or false; configure MemFlow in /plugin configure.' >&2
+        return 2 ;;
+    esac
     uv=$(command -v uv || true)
     if [ -z "$uv" ]; then
         printf '%s\n' 'Install uv 0.12.24, then run /memflow:status --repair.' >&2
@@ -73,8 +79,10 @@ prepare() {
     mkdir -p "$data"
     # A minimal environment isolates uv from project options, credentials, and
     # active virtual environments. No service configuration reaches the build.
+    # The saved plugin option is authoritative over inherited uv settings.
     env -i HOME="${HOME:-$data}" PATH="$PATH" UV_CACHE_DIR="$data/uv-cache" \
         UV_PYTHON_INSTALL_DIR="$data/python" UV_NO_ENV_FILE=1 UV_NO_CONFIG=1 \
+        UV_SYSTEM_CERTS="$system_certs" \
         "$uv" run --isolated --no-project --no-config --no-env-file \
         --managed-python --python 3.12 python "$root/scripts/plugin-bootstrap.py" \
         ensure --root "$root" --data "$data" --uv "$uv" --deadline "$deadline" </dev/null &

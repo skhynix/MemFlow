@@ -10,6 +10,12 @@
   "license": "Apache-2.0",
   "mcpServers": "./mcp.json",
   "userConfig": {
+    "install_system_certs": {
+      "type": "boolean",
+      "title": "Use system certificates during installation",
+      "description": "Use the operating system's trusted certificates for runtime downloads, including corporate CAs already installed there. Does not change Qdrant or embedding connections.",
+      "default": false
+    },
     "qdrant_url": {
       "type": "string",
       "title": "Qdrant URL",

@@ -231,6 +231,10 @@ def check_ready(
 
 
 def controlled_uv_environment(data: Path, directory: Path) -> dict[str, str]:
+    # The launcher validates and translates the saved plugin option for uv.
+    system_certs = os.environ.get("UV_SYSTEM_CERTS", "false")
+    if system_certs not in {"true", "false"}:
+        raise RuntimeFailure("The installation certificate option must be boolean.")
     return {
         "HOME": os.environ.get("HOME", str(data)),
         "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
@@ -239,6 +243,7 @@ def controlled_uv_environment(data: Path, directory: Path) -> dict[str, str]:
         "UV_PROJECT_ENVIRONMENT": str(directory / "venv"),
         "UV_NO_ENV_FILE": "1",
         "UV_NO_CONFIG": "1",
+        "UV_SYSTEM_CERTS": system_certs,
         "PYTHONNOUSERSITE": "1",
     }
 

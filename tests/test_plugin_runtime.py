@@ -518,3 +518,173 @@ def test_bootstrap_environment_does_not_include_secrets_or_uv_overrides(
     env = bootstrap.controlled_uv_environment(data, directory)
     assert "secret" not in str(env)
     assert env["UV_NO_ENV_FILE"] == "1"
+
+
+@pytest.fixture
+def uv_capture(layout, monkeypatch, tmp_path):
+    for name in (
+        "CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS",
+        "MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS",
+        "UV_SYSTEM_CERTS",
+        "UV_NATIVE_TLS",
+    ):
+        monkeypatch.delenv(name, raising=False)
+    for name, value in {
+        "UV_SYSTEM_CERTS": "true",
+        "UV_NATIVE_TLS": "true",
+        "UV_INDEX_URL": "https://secret@index",
+        "UV_INSECURE_HOST": "*",
+        "HTTPS_PROXY": "https://secret@proxy",
+        "SSL_CERT_FILE": "/private/cert.pem",
+        "CLAUDE_PLUGIN_OPTION_QDRANT_API_KEY": "secret",
+    }.items():
+        monkeypatch.setenv(name, value)
+    binaries = tmp_path / "bin"
+    binaries.mkdir()
+    captured = tmp_path / "uv-environment.json"
+    uv = binaries / "uv"
+    uv.write_text(
+        f"#!{sys.executable}\n"
+        "import json, os, pathlib, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('uv 0.12.24')\n"
+        "else:\n"
+        f"    pathlib.Path({str(captured)!r}).write_text(json.dumps(dict(os.environ)))\n"
+        "    print('installer output')\n"
+        "    sys.exit(1)\n"
+    )
+    uv.chmod(0o755)
+    monkeypatch.setenv("PATH", str(binaries) + os.pathsep + os.environ["PATH"])
+    return uv, captured
+
+
+@pytest.mark.parametrize(
+    "mode,option,arguments,expected",
+    [
+        ("ensure", None, [], "false"),
+        ("startup", "true", [], "true"),
+        ("startup", "false", [], "false"),
+        ("mcp", None, [], "false"),
+        ("mcp", "true", [], "true"),
+        ("mcp", "false", [], "false"),
+        ("ensure", None, ["--system-certs", "true"], "true"),
+        ("ensure", None, ["--system-certs", "false"], "false"),
+        ("ensure", "true", ["--system-certs", "false"], "false"),
+        ("ensure", "false", ["--system-certs", "true"], "true"),
+    ],
+)
+def test_saved_certificate_choice_controls_both_install_stages(
+    layout,
+    installer,
+    monkeypatch,
+    tmp_path,
+    uv_capture,
+    mode,
+    option,
+    arguments,
+    expected,
+):
+    root, data, _ = layout
+    uv, captured = uv_capture
+    if option is not None:
+        variable = (
+            "MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS"
+            if mode == "mcp"
+            else "CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS"
+        )
+        monkeypatch.setenv(variable, option)
+    command = {
+        "startup": ["hook", "--event", "startup"],
+        "mcp": ["mcp", "--prepare"],
+        "ensure": ["ensure"],
+    }[mode]
+    # Ambient uv settings must not override either saved choice.
+    monkeypatch.setenv("UV_SYSTEM_CERTS", "false" if expected == "true" else "true")
+    result = subprocess.run(
+        [
+            "/bin/sh",
+            str(root / "scripts/plugin-runtime.sh"),
+            *command,
+            "--root",
+            str(root),
+            "--data",
+            str(data),
+            *arguments,
+        ],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    # The fake uv stops after capturing Python preparation; startup stays usable.
+    assert result.returncode == (0 if mode == "startup" else 1)
+    if mode == "mcp":
+        assert result.stdout == ""  # Failed preparation cannot pollute MCP stdout.
+    first_stage = json.loads(captured.read_text())
+    assert first_stage["UV_SYSTEM_CERTS"] == expected
+    # Bootstrap receives the launcher's normalized value, not the parent shell's.
+    monkeypatch.setenv("UV_SYSTEM_CERTS", first_stage["UV_SYSTEM_CERTS"])
+    bootstrap.ensure(root, data, str(uv), time.time() + 5)
+    for env in (first_stage, installer.call_args.kwargs["env"]):
+        assert env["UV_SYSTEM_CERTS"] == expected
+        assert "secret" not in str(env)
+        assert (
+            not {
+                "UV_NATIVE_TLS",
+                "UV_INDEX_URL",
+                "UV_INSECURE_HOST",
+                "HTTPS_PROXY",
+                "SSL_CERT_FILE",
+                "CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS",
+            }
+            & env.keys()
+        )
+        assert env["UV_NO_ENV_FILE"] == env["UV_NO_CONFIG"] == "1"
+
+
+@pytest.mark.parametrize("mode", ["ensure", "startup", "mcp"])
+@pytest.mark.parametrize("value", ["invalid-private-value", "$(touch injected)"])
+def test_invalid_certificate_choice_refuses_download_without_evaluation(
+    layout, monkeypatch, tmp_path, uv_capture, mode, value
+):
+    root, data, _ = layout
+    _, captured = uv_capture
+    if mode == "startup":
+        monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS", value)
+        arguments = ["hook", "--event", "startup"]
+    elif mode == "mcp":
+        monkeypatch.setenv("MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS", value)
+        arguments = ["mcp", "--prepare"]
+    else:
+        arguments = ["ensure", "--system-certs", value]
+    result = subprocess.run(
+        [
+            "/bin/sh",
+            str(root / "scripts/plugin-runtime.sh"),
+            *arguments,
+            "--root",
+            str(root),
+            "--data",
+            str(data),
+        ],
+        cwd=tmp_path,
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == (0 if mode == "startup" else 2)
+    assert "must be true or false" in result.stderr
+    assert value not in result.stdout + result.stderr
+    assert not captured.exists()
+    assert not (tmp_path / "injected").exists()
+    assert list(data.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", ["", "invalid", "$(touch injected)"])
+def test_bootstrap_refuses_invalid_internal_certificate_choice(
+    layout, monkeypatch, value
+):
+    _, data, directory = layout
+    monkeypatch.setenv("UV_SYSTEM_CERTS", value)
+    with pytest.raises(bootstrap.RuntimeFailure, match="must be boolean"):
+        bootstrap.controlled_uv_environment(data, directory)

@@ -32,6 +32,10 @@ def test_plugin_names_versions_and_default_components():
         assert field["sensitive"] is True
         assert field["required"] is False
         assert field["default"] == ""
+    installer = plugin["userConfig"]["install_system_certs"]
+    assert installer["type"] == "boolean"
+    assert installer["default"] is False
+    assert not installer.get("sensitive", False)
 
 
 def test_management_skills_require_explicit_invocation_without_tool_approvals():
@@ -42,7 +46,8 @@ def test_management_skills_require_explicit_invocation_without_tool_approvals():
         assert frontmatter["disable-model-invocation"] is True
         assert frontmatter["user-invocable"] is True
         assert "allowed-tools" not in frontmatter
-        assert "${user_config." not in text
+        config_refs = re.findall(r"\$\{user_config\.([^}]+)\}", text)
+        assert config_refs == (["install_system_certs"] if name == "status" else [])
 
 
 def test_every_mcp_option_is_explicitly_mapped_without_shell_expansion():
