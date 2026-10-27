@@ -62,7 +62,7 @@ prepare() {
     fi
     uv=$(command -v uv || true)
     if [ -z "$uv" ]; then
-        printf '%s\n' 'Install uv 0.12.24, then run scripts/plugin-runtime.sh ensure with --root and --data.' >&2
+        printf '%s\n' 'Install uv 0.12.24, then run /memflow:status --repair.' >&2
         return 1
     fi
     version=$("$uv" --version 2>/dev/null || true)
@@ -118,7 +118,7 @@ case "$mode" in
         if ready; then
             printf '%s\n' 'Runtime ready. MCP connection and service health: unknown; use /mcp to reconnect if needed.'
         else
-            printf '%s\n' 'Runtime unavailable. If automatic preparation is still running, wait for it to finish. Use scripts/plugin-runtime.sh ensure with --root and --data after failed or interrupted setup; close sessions and reinstall for damaged or unknown lifecycle state.'
+            printf '%s\n' 'Runtime unavailable. If automatic preparation is still running, wait for it to finish. Use /memflow:status --repair after failed or interrupted setup; close sessions and reinstall for damaged or unknown lifecycle state.'
         fi ;;
     ensure)
         prepare
@@ -129,19 +129,19 @@ case "$mode" in
             # serializes preparation; stdout must contain only MCP messages.
             prepare >&2
         elif ! ready; then
-            printf '%s\n' 'MemFlow runtime unavailable; startup or scripts/plugin-runtime.sh ensure with --root and --data prepares it. Reconnect in /mcp afterward.' >&2
+            printf '%s\n' 'MemFlow runtime unavailable; startup or /memflow:status --repair prepares it. Reconnect in /mcp afterward.' >&2
             exit 1
         fi
         exec "$python" -I -m memflow.mcp_server ;;
     hook)
         if [ "$event" = startup ]; then
             if ! prepare >&2; then
-                printf '%s\n' 'MemFlow runtime preparation failed; use runtime diagnostics (see README).' >&2
+                printf '%s\n' 'MemFlow runtime preparation failed; use /memflow:status.' >&2
                 exit 0
             fi
             printf '%s\n' 'MemFlow runtime ready; reconnect in /mcp if disconnected.' >&2
         elif ! ready check-published; then
-            printf '%s\n' 'MemFlow hook skipped: runtime unavailable; use runtime diagnostics (see README).' >&2
+            printf '%s\n' 'MemFlow hook skipped: runtime unavailable; use /memflow:status.' >&2
             exit 0
         fi
         exec "$python" -I -m memflow.claude_hook ;;

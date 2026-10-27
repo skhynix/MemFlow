@@ -97,7 +97,7 @@ def remaining(deadline: float) -> float:
     seconds = deadline - time.time()
     if seconds <= 0:
         raise RuntimeFailure(
-            "Runtime preparation timed out; retry scripts/plugin-runtime.sh ensure with --root and --data."
+            "Runtime preparation timed out; retry /memflow:status --repair."
         )
     return seconds
 
@@ -130,12 +130,12 @@ def run_child(
             stdout, _ = process.communicate(timeout=remaining(deadline))
         except subprocess.TimeoutExpired:
             raise RuntimeFailure(
-                f"{stage} timed out; retry scripts/plugin-runtime.sh ensure with --root and --data."
+                f"{stage} timed out; retry /memflow:status --repair."
             ) from None
         if process.returncode:
             raise RuntimeFailure(
                 f"{stage} failed (exit code {process.returncode}); "
-                "retry scripts/plugin-runtime.sh ensure with --root and --data."
+                "retry /memflow:status --repair."
             )
         return stdout
     finally:
@@ -214,9 +214,7 @@ def check_ready(
     if record.get("runtime_id") != identity or record.get("platform") != platform_tag():
         raise RuntimeFailure("Runtime lifecycle is unknown. " + RECOVERY)
     if record["state"] != "published":
-        raise RuntimeFailure(
-            "Runtime is incomplete; run scripts/plugin-runtime.sh ensure with --root and --data."
-        )
+        raise RuntimeFailure("Runtime is incomplete; run /memflow:status --repair.")
     try:
         actual = interpreter_record(
             root, directory, deadline, verify_imports=verify_imports
@@ -329,7 +327,7 @@ def main() -> int:
 
     def cancelled(signum, frame):
         raise RuntimeFailure(
-            "Runtime preparation cancelled; retry scripts/plugin-runtime.sh ensure with --root and --data."
+            "Runtime preparation cancelled; retry /memflow:status --repair."
         )
 
     signal.signal(signal.SIGTERM, cancelled)
@@ -358,7 +356,7 @@ def main() -> int:
     except Exception as exc:
         print(
             f"Runtime preparation failed ({type(exc).__name__}); "
-            "inspect runtime diagnostics (see README).",
+            "inspect /memflow:status.",
             file=sys.stderr,
         )
     return 1

@@ -7,6 +7,8 @@ import json
 import re
 from pathlib import Path
 
+import yaml
+
 from memflow.plugin_project import READ_SKILL_TOOL_NAME
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -30,6 +32,17 @@ def test_plugin_names_versions_and_default_components():
         assert field["sensitive"] is True
         assert field["required"] is False
         assert field["default"] == ""
+
+
+def test_management_skills_require_explicit_invocation_without_tool_approvals():
+    for name in ("add", "sync", "list", "status", "catalog"):
+        text = (ROOT / "skills" / name / "SKILL.md").read_text()
+        frontmatter = yaml.safe_load(text.split("---", 2)[1])
+        assert frontmatter["name"] == name
+        assert frontmatter["disable-model-invocation"] is True
+        assert frontmatter["user-invocable"] is True
+        assert "allowed-tools" not in frontmatter
+        assert "${user_config." not in text
 
 
 def test_every_mcp_option_is_explicitly_mapped_without_shell_expansion():

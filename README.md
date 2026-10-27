@@ -36,14 +36,14 @@ settings are shared across your projects.
 URLs cannot embed credentials or query strings. Use `/plugin configure` to select
 MemFlow and edit these settings. Credentials stay in Claude-managed configuration
 and process memory. The plugin does not read `.env` or inherit SDK connection,
-hybrid, or reranker tuning variables.
+hybrid, or reranker tuning variables. No `/memflow:setup` command is required.
 
 Start a fresh Claude session after installation. Both the startup hook and MCP
 launcher ensure the runtime is ready before using it, with an installation lock
 and a 600-second preparation deadline. MCP connects automatically when preparation
 and server initialization finish within Claude's startup window (30 seconds by
 default). A longer first download can exceed that window while the startup hook
-continues preparation. Once runtime diagnostics report `Runtime ready`, reconnect
+continues preparation. Once `/memflow:status` reports `Runtime ready`, reconnect
 MemFlow in `/mcp`. Claude can cache a failed connection across restarts, so restarting
 alone may not reconnect it. **Runtime ready and MCP connected are separate states.**
 
@@ -54,64 +54,56 @@ separate native installation checks before release.
 
 ## Manage stored skills
 
-Ask Claude to use MemFlow's `status`, `add_skill`, `list_skills`, or `sync_skill`
-MCP tool. Paths are relative to your session's project directory. For example:
+Enter these commands in Claude's prompt, with paths relative to your session's
+project directory:
 
 ```text
-Check MemFlow's service status.
-Import ./skills/review into MemFlow with trust_state set to trusted.
-List the skills stored in MemFlow.
-Synchronize the existing MemFlow skill from ./skills/review.
+/memflow:status
+/memflow:add ./skills/review --trust-state trusted
+/memflow:list
+/memflow:sync ./skills/review
 ```
 
-`add_skill` accepts a skill directory or a `SKILL.md` file. It preserves the
-library's source-derived ID and defaults to untrusted data unless you explicitly
-select a trust state. Only mark instructions you trust as `trusted`. `add_skill`
-may create the collection and required payload indexes after checking service
-compatibility.
+`add` accepts a skill directory or a `SKILL.md` file. It preserves the library's
+source-derived ID and defaults to untrusted data unless you explicitly select a
+trust state. Only mark instructions you trust as `trusted`. `add` may create the
+collection and required payload indexes after checking service compatibility.
 
-`sync_skill` accepts an existing exact ID or source path. It retains the stored
-user, source, and trust state, marks missing sources stale, and never initializes
-a collection or indexes. `list_skills` accepts `user_id` and `trust_state`
-filters; `add_skill` also accepts `user_id`. Registration stores a snapshot:
-editing a source file requires an explicit sync.
+`sync` accepts an existing exact ID or source path. It retains the stored user,
+source, and trust state, marks missing sources stale, and never initializes a
+collection or indexes. `list` accepts `--user-id` and `--trust-state` filters;
+`add` also accepts `--user-id`. Registration stores a snapshot: editing a source
+file requires an explicit sync.
 
 Hooks and MCP use the project selected when the Claude session starts. Adding
 access with `/add-dir` or changing the working directory during a session does
 not retarget MemFlow's relative paths, logs, or project configuration. Start a
 new Claude session in another project to use it as the MemFlow project.
 
-Ordinary task prompts automatically retrieve relevant skills. Request management
-writes explicitly in the current prompt. MCP tools use Claude's normal tool
-permissions; the plugin adds no permission rules or approval bypass.
+Ordinary task prompts automatically retrieve relevant skills. Management skills
+load only when invoked, and management writes require an explicit current user
+request, including a direct natural-language request. This is a workflow under
+Claude's normal tool permissions: the plugin adds no permission rules or approval
+bypass, and skill frontmatter does not make MCP tools technically uncallable.
 
 Installing or configuring MemFlow keeps native Claude skills visible. Disabling
 the plugin through `/plugin` stops its integrations; Qdrant records remain.
 
 ## Diagnose and repair
 
-Run the shell launcher with the absolute installed plugin root and its
-Claude-managed data directory. Replace the placeholders with those paths:
-
-```sh
-sh "<plugin-root>/scripts/plugin-runtime.sh" diagnose --root "<plugin-root>" --data "<plugin-data>"
+```text
+/memflow:status
+/memflow:status --repair
 ```
 
-The read-only diagnostic works even before Python or MCP is available. When MCP
-is connected, ask Claude to call MemFlow's `status` tool to validate settings,
-read Qdrant collection metadata, and request an embedding for a fixed diagnostic
-string. Without MCP, service health is **unknown**. Neither diagnostic creates a
+Plain status is read-only. It runs an independent shell diagnostic even before
+Python or MCP is available. When MCP is connected, it also validates settings,
+reads Qdrant collection metadata, and requests an embedding for a fixed diagnostic
+string. Without MCP, service health is **unknown**. No status operation creates a
 collection, builds indexes, imports skills, or changes Claude settings.
 
-Explicit repair retries failed or interrupted runtime preparation with the
-launcher's `ensure` mode:
-
-```sh
-sh "<plugin-root>/scripts/plugin-runtime.sh" ensure --root "<plugin-root>" --data "<plugin-data>"
-```
-
-Repair never changes connection settings or stored skills. A missing collection
-is a valid pre-import state.
+Repair explicitly retries runtime preparation. It never changes connection
+settings or stored skills. A missing collection is a valid pre-import state.
 
 Preparation failures report the failing stage and a process exit code or OS
 error number when available. Run explicit repair to reproduce an installation
@@ -127,7 +119,7 @@ output is withheld because it can contain URLs or credentials.
 | Runtime ready, MCP disconnected | Reconnect in `/mcp`; repair is unnecessary |
 | Published runtime damaged or lifecycle unknown | Close affected sessions, then uninstall/reinstall to recreate plugin data |
 | Authentication failure or timeout | Check the indicated service and Claude-managed credentials |
-| Missing collection | Request an explicit `add_skill` call |
+| Missing collection | Import a skill with an explicit `add` |
 | Incompatible dense schema | Select a compatible collection with the configured dimension |
 | Read-only sparse schema | Read existing dense vectors, or choose a separate dense-only collection for add/sync |
 | No retrieval result | Check list/status, then retrieval thresholds and the metadata-only hook log |
@@ -186,17 +178,17 @@ A reminder requests current stored content; it does not prove Claude reread it.
 
 ## Optional native catalog control
 
-Ask Claude to call MemFlow's read-only `catalog_status` MCP tool to inspect
-native skill visibility. Request mutations explicitly with a mode and scope:
+Catalog status is read-only by default. Mutations require an explicit mode and
+scope:
 
 ```text
-catalog_status()
-catalog_apply(mode="minimize", scope="repository")
-catalog_apply(mode="disable", scope="repository")
-catalog_restore(scope="repository")
+/memflow:catalog
+/memflow:catalog minimize --scope repository
+/memflow:catalog disable --scope repository
+/memflow:catalog restore --scope repository
 ```
 
-For a non-Git project use `scope="directory"`. In Git repositories, local settings
+For a non-Git project use `--scope directory`. In Git repositories, local settings
 are shared through `<main-checkout>/.claude/settings.local.json`. Restrictions
 therefore affect the main checkout and linked worktrees. Discovery uses native
 skills in the current checkout and Claude's effective configuration directory,

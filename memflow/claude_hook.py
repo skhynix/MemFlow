@@ -848,7 +848,7 @@ def run_hook(
     except Exception:
         if project_root is not None:
             print(
-                "MemFlow hook configuration is unavailable; inspect runtime diagnostics (see README).",
+                "MemFlow hook configuration is unavailable; inspect /memflow:status.",
                 file=sys.stderr,
             )
         return ""
@@ -1147,10 +1147,7 @@ def run_hook(
         return planned_stdout
     except Exception as exc:
         if project_root is not None:
-            print(
-                "MemFlow hook failed; inspect runtime diagnostics (see README).",
-                file=sys.stderr,
-            )
+            print("MemFlow hook failed; inspect /memflow:status.", file=sys.stderr)
         is_user_prompt_submit = (
             hook_input is not None and hook_input.hook_event_name == "UserPromptSubmit"
         )
