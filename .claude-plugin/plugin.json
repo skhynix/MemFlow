@@ -62,6 +62,27 @@
       "required": false,
       "sensitive": true,
       "default": ""
+    },
+    "skill_max_bytes": {
+      "type": "number",
+      "title": "Maximum source bytes per skill",
+      "description": "Includes SKILL.md; reject the whole skill when exceeded.",
+      "default": 10485760,
+      "min": 1
+    },
+    "skill_max_files": {
+      "type": "number",
+      "title": "Maximum files per skill",
+      "description": "Includes SKILL.md; directories do not count.",
+      "default": 1000,
+      "min": 1
+    },
+    "qdrant_max_request_bytes": {
+      "type": "number",
+      "title": "Maximum serialized Qdrant request bytes",
+      "description": "Client budget including Base64, metadata and vectors. Match your deployment limit; the server may reject smaller requests.",
+      "default": 33554432,
+      "min": 1
     }
   }
 }

@@ -76,6 +76,7 @@ def env_flag(name: str, default: str = "off") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "on", "true", "yes")
 
 
+from memflow.bundles import DEFAULT_REQUEST_BYTES, positive_integer  # noqa: E402
 from memflow.models import SearchResult, SkillRecord, skill_search_text  # noqa: E402
 
 logger = logging.getLogger(__name__)
@@ -865,10 +866,17 @@ class QdrantStore(VectorStore):
         query_instruction: str | None = None,
         emb_max_tokens: int | None = None,
         *,
+        max_request_bytes: int | None = None,
         provision: bool = True,
         create_with_sparse: bool | None = None,
         strict_embedding: bool | None = None,
     ) -> None:
+        self._max_request_bytes = positive_integer(
+            max_request_bytes
+            if max_request_bytes is not None
+            else os.getenv("QDRANT_MAX_REQUEST_BYTES", str(DEFAULT_REQUEST_BYTES)),
+            "QDRANT_MAX_REQUEST_BYTES",
+        )
         # Load Qdrant-specific config from QDRANT_* env when not provided
         if base_url is None:
             base_url = os.getenv("QDRANT_BASE_URL", "http://localhost:6333")

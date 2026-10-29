@@ -92,6 +92,107 @@ def test_build_resource_manifest_records_only_auxiliary_manifests(tmp_path):
     assert set(manifest["assets"][0]) == {"path", "sha256", "size"}
 
 
+def test_standalone_manifest_ignores_registration_limits_and_unrelated_entries(
+    tmp_path, monkeypatch
+):
+    from memflow.bundles import BundleLimits
+
+    (tmp_path / "SKILL.md").write_text("# Skill")
+    (tmp_path / "scripts").mkdir()
+    script = tmp_path / "scripts/run"
+    script.write_bytes(b"script")
+    (tmp_path / "large.bin").write_bytes(b"x" * 32)
+    (tmp_path / "link").symlink_to(script)
+    monkeypatch.setenv("MEMFLOW_SKILL_MAX_BYTES", "1")
+    monkeypatch.setenv("MEMFLOW_SKILL_MAX_FILES", "1")
+    manifest = build_resource_manifest(tmp_path)
+    assert manifest["scripts"] == [
+        {
+            "path": "scripts/run",
+            "sha256": hashlib.sha256(b"script").hexdigest(),
+            "size": 6,
+        }
+    ]
+    with pytest.raises(ValueError, match="symlink"):
+        load_skill(tmp_path, limits=BundleLimits())
+
+
+def test_standalone_manifest_resolves_root_and_keeps_contained_file_links(tmp_path):
+    root = tmp_path / "skill"
+    (root / "scripts").mkdir(parents=True)
+    resource = root / "resource"
+    resource.write_bytes(b"data")
+    (root / "scripts/inside").symlink_to(resource)
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"outside")
+    (root / "scripts/outside").symlink_to(outside)
+    alias = tmp_path / "alias"
+    alias.symlink_to(root, target_is_directory=True)
+    assert build_resource_manifest(alias)["scripts"] == [
+        {"path": "resource", "sha256": hashlib.sha256(b"data").hexdigest(), "size": 4}
+    ]
+
+
+def test_registration_resource_metadata_uses_the_full_captured_bundle(tmp_path):
+    (tmp_path / "SKILL.md").write_text("# Skill")
+    (tmp_path / "resource.bin").write_bytes(b"data")
+    assert build_resource_manifest(tmp_path)["has_aux_files"] is False
+    record = load_skill(tmp_path)
+    assert record.metadata["skill"]["resources"]["has_aux_files"] is True
+    assert [item["path"] for item in record.bundle["files"]] == [
+        "SKILL.md",
+        "resource.bin",
+    ]
+
+
+def test_load_extracts_only_markdown_from_the_captured_bytes(tmp_path, monkeypatch):
+    import base64
+
+    import memflow.skills as skills_module
+    from memflow.bundles import validate_bundle
+
+    original = b"# Captured\r\nNUL: \x00\r\n"
+    (tmp_path / "SKILL.md").write_bytes(original)
+    (tmp_path / "resource").write_bytes(b"x" * (256 * 1024))
+    collect = skills_module.collect_bundle
+    decode = base64.b64decode
+    decoded_sizes = []
+
+    def collect_then_change(*args):
+        bundle = collect(*args)
+        (tmp_path / "SKILL.md").write_bytes(b"# Changed")
+        return bundle
+
+    def track_decode(*args, **kwargs):
+        result = decode(*args, **kwargs)
+        decoded_sizes.append(len(result))
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(skills_module, "collect_bundle", collect_then_change)
+        patch.setattr(base64, "b64decode", track_decode)
+        record = load_skill(tmp_path)
+    assert record.content.encode() == original
+    assert decoded_sizes == [len(original)]
+    assert validate_bundle(record.bundle, record.content)["SKILL.md"] == original
+
+
+def test_load_rejects_markdown_removed_before_collection(tmp_path, monkeypatch):
+    import memflow.skills as skills_module
+
+    source = tmp_path / "SKILL.md"
+    source.write_text("# Skill")
+    collect = skills_module.collect_bundle
+
+    def collect_after_removal(*args):
+        source.unlink()
+        return collect(*args)
+
+    monkeypatch.setattr(skills_module, "collect_bundle", collect_after_removal)
+    with pytest.raises(ValueError, match="Bundle must contain SKILL.md"):
+        load_skill(tmp_path)
+
+
 def test_load_skill_from_directory_preserves_raw_content_and_metadata(tmp_path):
     root = tmp_path / "commit-craft"
     root.mkdir()

@@ -26,6 +26,8 @@ class SkillRecord:
     kind: str = "skill"
     source_path: str | None = None
     metadata: dict[str, Any] = field(default_factory=dict)
+    bundle: dict[str, Any] | None = None
+    bundle_loaded: bool = True  # False for discovery projections; never upsert them.
     created_at: str = field(default_factory=lambda: datetime.now().isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now().isoformat())
 

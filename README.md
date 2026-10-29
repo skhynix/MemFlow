@@ -365,3 +365,27 @@ uv run --extra benchmark benchmark/skill_reason_bench/plot_recall_curves.py \
 
 See the [SkillReason-Bench guide](benchmark/skill_reason_bench/README.md) for
 seeding, retrieval, evaluation, and plotting options.
+
+### Skill file limits
+
+File-based registration captures the entire skill root, including arbitrary
+nested files, hidden files, binary data, executable flags and empty directories.
+It excludes `.git` entries at every depth, but includes `.gitignore` and ignored
+files. Symlinks and special files fail the entire registration.
+Paths must be canonical relative paths; filenames containing backslashes are
+rejected, including on filesystems that permit them.
+
+The defaults are **10 MiB of original bytes and 1,000 regular files**, including
+`SKILL.md`. These are MemFlow operational limits, not Agent Skills restrictions.
+Set Python environment variables `MEMFLOW_SKILL_MAX_BYTES` and
+`MEMFLOW_SKILL_MAX_FILES`, or pass `BundleLimits(max_bytes=..., max_files=...)`
+to `load_skill(..., limits=...)` or `MemFlow(..., bundle_limits=...)`.
+In Claude's `/plugin configure memflow`, use `skill_max_bytes` and
+`skill_max_files`. Values must be positive integers.
+Directory count and depth have no separate budget. These file limits therefore
+do not bound traversal work for trees containing many empty directories.
+
+`QDRANT_MAX_REQUEST_BYTES` (Python) or `qdrant_max_request_bytes` (plugin) sets
+a separate serialized request budget, defaulting to 32 MiB. Match it to the
+Qdrant deployment: Base64, JSON, vectors and metadata add overhead beyond source
+bytes. Passing a client budget check does not guarantee server acceptance.

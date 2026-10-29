@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import os
 from datetime import datetime
@@ -13,6 +14,7 @@ from typing import Any
 
 import yaml
 
+from memflow.bundles import BundleLimits, collect_bundle
 from memflow.models import SkillRecord, skill_search_text
 
 SUPPORTED_TRUST_STATES = {"trusted", "unknown", "blocked"}
@@ -58,7 +60,9 @@ def _resolve_skill_path(path: str | Path) -> Path:
         raise ValueError(f"Expected a skill directory or SKILL.md path: {path}")
     if not source.exists():
         raise FileNotFoundError(f"SKILL.md not found: {source}")
-    return source.resolve()
+    if source.is_symlink():
+        raise ValueError("SKILL.md must not be a symlink")
+    return source.parent.resolve() / source.name
 
 
 def parse_skill_frontmatter(text: str) -> tuple[dict[str, Any], str]:
@@ -146,41 +150,54 @@ def _body_index(text: str) -> dict[str, Any]:
     }
 
 
-def build_resource_manifest(root_path: Path) -> dict[str, Any]:
-    """Build manifests for scripts, references, and assets under a skill root."""
-    root = root_path.expanduser().resolve()
-    manifest: dict[str, Any] = {
-        "has_aux_files": False,
-        "scripts": [],
-        "references": [],
-        "assets": [],
+def build_resource_manifest(
+    root_path: Path, bundle: dict[str, Any] | None = None
+) -> dict[str, Any]:
+    """Describe standard resource directories or summarize a captured bundle.
+
+    Standalone calls preserve the scripts/references/assets discovery API.
+    Registration supplies its full-root bundle to reuse the captured bytes.
+    """
+    if bundle is None:
+        root = root_path.expanduser().resolve()
+        manifest: dict[str, Any] = {
+            "has_aux_files": False,
+            "scripts": [],
+            "references": [],
+            "assets": [],
+        }
+        for section in ("scripts", "references", "assets"):
+            section_path = root / section
+            if not section_path.exists() or not section_path.is_dir():
+                continue
+            for path in sorted(section_path.rglob("*")):
+                try:
+                    resolved = path.resolve()
+                except OSError:
+                    continue
+                if not resolved.is_file() or not resolved.is_relative_to(root):
+                    continue
+                info = resolved.stat()
+                manifest[section].append(
+                    {
+                        "path": resolved.relative_to(root).as_posix(),
+                        "sha256": _sha256_file(resolved),
+                        "size": info.st_size,
+                    }
+                )
+        manifest["has_aux_files"] = any(
+            manifest[section] for section in ("scripts", "references", "assets")
+        )
+        return manifest
+    manifest = {
+        "has_aux_files": any(item["path"] != "SKILL.md" for item in bundle["files"]),
     }
-
     for section in ("scripts", "references", "assets"):
-        section_path = root / section
-        if not section_path.exists() or not section_path.is_dir():
-            continue
-        entries = []
-        for path in sorted(section_path.rglob("*")):
-            try:
-                resolved = path.resolve()
-            except OSError:
-                continue
-            if not resolved.is_file() or not resolved.is_relative_to(root):
-                continue
-            stat = resolved.stat()
-            entries.append(
-                {
-                    "path": resolved.relative_to(root).as_posix(),
-                    "sha256": _sha256_file(resolved),
-                    "size": stat.st_size,
-                }
-            )
-        manifest[section] = entries
-
-    manifest["has_aux_files"] = any(
-        manifest[section] for section in ("scripts", "references", "assets")
-    )
+        manifest[section] = [
+            {key: item[key] for key in ("path", "sha256", "size")}
+            for item in bundle["files"]
+            if item["path"].startswith(section + "/")
+        ]
     return manifest
 
 
@@ -269,6 +286,7 @@ def build_skill_metadata(
     source: str = "local",
     trust_state: str | None = None,
     indexed_at: str | None = None,
+    bundle: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build MemFlow metadata for a parsed skill."""
     indexed_at = indexed_at or _now_iso()
@@ -299,7 +317,7 @@ def build_skill_metadata(
                 normalized_frontmatter.get("file_patterns")
             ),
             "tools": _normalize_list(normalized_frontmatter.get("tools")),
-            "resources": build_resource_manifest(root_path),
+            "resources": build_resource_manifest(root_path, bundle),
         },
         "governance": _governance_metadata(resolved_trust_state, source),
         "index": {
@@ -329,11 +347,21 @@ def load_skill(
     *,
     source: str = "local",
     trust_state: str | None = None,
+    limits: BundleLimits | None = None,
 ) -> SkillRecord:
     """Load a skill directory or direct SKILL.md path into a SkillRecord."""
     source_path = _resolve_skill_path(path)
     root_path = source_path.parent
-    raw_text = source_path.read_text(encoding="utf-8")
+    bundle = collect_bundle(root_path, limits or BundleLimits.from_environment())
+    # The collector constructs canonical entries from the bytes it reads. Extract
+    # Markdown from that snapshot without decoding and hashing every file again.
+    # Store writes and persisted-bundle reads still validate the entire bundle.
+    markdown = next(
+        (item for item in bundle["files"] if item["path"] == "SKILL.md"), None
+    )
+    if markdown is None:
+        raise ValueError("Bundle must contain SKILL.md")
+    raw_text = base64.b64decode(markdown["data"], validate=True).decode("utf-8")
     frontmatter, _body = parse_skill_frontmatter(raw_text)
     normalized = _normalize_frontmatter(frontmatter)
     name = str(normalized.get("name") or root_path.name)
@@ -348,6 +376,7 @@ def load_skill(
         source=source,
         trust_state=trust_state,
         indexed_at=now,
+        bundle=bundle,
     )
     return SkillRecord(
         id=skill_id(source_path, name),
@@ -359,6 +388,7 @@ def load_skill(
         kind="skill",
         source_path=str(source_path),
         metadata=metadata,
+        bundle=bundle,
         created_at=now,
         updated_at=now,
     )

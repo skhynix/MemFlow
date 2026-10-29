@@ -36,4 +36,6 @@ def session_project(
 
 def source_path(value: str, project: Path) -> Path:
     path = Path(value).expanduser()
-    return (project / path).resolve()
+    # Leave the final component intact so collection can reject SKILL.md links.
+    absolute = project / path
+    return absolute.parent.resolve() / absolute.name

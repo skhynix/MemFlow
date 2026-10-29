@@ -153,19 +153,20 @@ def add_skill(
     May create the collection and indexes. Never infer trusted status or invoke
     this operation as a startup, retrieval, status, or error-recovery action.
     """
+    from memflow.bundles import BundleLimits
     from memflow.manager import _skill_api_payload
     from memflow.skills import load_skill
 
     project = session_project()
+    settings = PluginSettings.from_environment("mcp")
     record = load_skill(
         source_path(path, project),
         user_id=user_id,
         source=source,
         trust_state=trust_state,
+        limits=BundleLimits(settings.skill_max_bytes, settings.skill_max_files),
     )
-    manager = create_plugin_manager(
-        PluginSettings.from_environment("mcp"), operation="add"
-    )
+    manager = create_plugin_manager(settings, operation="add")
     try:
         manager.store.add(record)
         return _skill_api_payload(record, "ADD_SKILL")

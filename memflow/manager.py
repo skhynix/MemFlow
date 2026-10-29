@@ -14,6 +14,7 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+from memflow.bundles import BundleLimits
 from memflow.models import SearchResult, SkillRecord
 from memflow.skills import load_skill
 from memflow.store import (
@@ -165,6 +166,7 @@ class MemFlow:
         use_env: bool = True,
         hybrid_search: bool | None = None,
         rerank: bool = True,
+        bundle_limits: BundleLimits | None = None,
     ) -> None:
         if use_env:
             _load_env_file()
@@ -178,6 +180,7 @@ class MemFlow:
                 )
             store = QdrantStore()
         self.store = store
+        self.bundle_limits = bundle_limits or BundleLimits.from_environment()
         # Hybrid search config (read from env).
         # Top-K parameters govern the pipeline depth:
         #   HYBRID_SPARSE_SEARCH_TOP_K / HYBRID_DENSE_SEARCH_TOP_K — Qdrant prefetch limits
@@ -260,7 +263,11 @@ class MemFlow:
     ) -> dict:
         """Index a skill directory or direct SKILL.md path."""
         record = load_skill(
-            path, user_id=user_id, source=source, trust_state=trust_state
+            path,
+            user_id=user_id,
+            source=source,
+            trust_state=trust_state,
+            limits=self.bundle_limits,
         )
         self.store.add(record)
         return _skill_api_payload(record, "ADD_SKILL")
@@ -332,11 +339,12 @@ class MemFlow:
                 user_id=existing.user_id,
                 source=source,
                 trust_state=trust_state,
+                limits=self.bundle_limits,
             )
             record.id = existing.id
             record.created_at = existing.created_at
         else:
-            record = load_skill(path)
+            record = load_skill(path, limits=self.bundle_limits)
 
         self.store.add(record)
         return _skill_api_payload(record, "SYNC_SKILL")

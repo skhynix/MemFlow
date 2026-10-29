@@ -305,3 +305,34 @@ def test_plugin_manager_never_loads_dotenv_or_inherited_tuning(
         assert manager.search_skills("task", top_k=3) == []
     assert services[0].query_points.call_args.kwargs["limit"] == 3
     assert_no_mutation(services[0])
+
+
+@pytest.mark.parametrize(
+    "name", ["skill_max_bytes", "skill_max_files", "qdrant_max_request_bytes"]
+)
+@pytest.mark.parametrize("bad", ["0", "-1", "3.5", "bad", ""])
+def test_invalid_bundle_configuration(values, name, bad):
+    with pytest.raises(ConfigurationError, match=name):
+        PluginSettings.from_values({**values, name: bad})
+
+
+def test_mcp_environment_passes_limits_to_runtime(values, monkeypatch):
+    import memflow.plugin_services as services
+    from memflow.bundles import BundleLimits
+
+    env = {"MEMFLOW_PLUGIN_" + k.upper(): v for k, v in values.items()}
+    env.update(
+        MEMFLOW_PLUGIN_SKILL_MAX_BYTES="20",
+        MEMFLOW_PLUGIN_SKILL_MAX_FILES="2",
+        MEMFLOW_PLUGIN_QDRANT_MAX_REQUEST_BYTES="500",
+    )
+    settings = PluginSettings.from_environment("mcp", env)
+    monkeypatch.setattr(
+        services,
+        "_inspect_collection",
+        lambda s: ({"readable": True, "state": "ready"}, None),
+    )
+    monkeypatch.setattr(services.QdrantStore, "_init_collection", lambda self: None)
+    manager = create_plugin_manager(settings)
+    assert manager.bundle_limits == BundleLimits(20, 2)
+    assert manager.store._max_request_bytes == 500

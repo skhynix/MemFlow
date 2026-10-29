@@ -9,6 +9,7 @@ import json
 import subprocess
 import sys
 import textwrap
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -112,7 +113,11 @@ def management(monkeypatch, tmp_path):
 
     monkeypatch.setattr(mcp, "create_plugin_manager", create)
     monkeypatch.setattr(
-        mcp.PluginSettings, "from_environment", lambda transport: object()
+        mcp.PluginSettings,
+        "from_environment",
+        lambda transport: SimpleNamespace(
+            skill_max_bytes=10485760, skill_max_files=1000
+        ),
     )
     monkeypatch.setattr(mcp, "_manager", None)
     monkeypatch.setenv("MEMFLOW_PLUGIN_INITIAL_CWD", str(tmp_path))
@@ -180,29 +185,16 @@ def test_sync_missing_record_never_imports(management):
     assert manager.store.list() == []
 
 
-@pytest.mark.parametrize("target", ["alias", "alias/SKILL.md", "id"])
-def test_sync_resolves_symlinked_skill_file_after_directory_expansion(
-    management, target
-):
+@pytest.mark.parametrize("target", ["alias", "alias/SKILL.md"])
+def test_add_rejects_symlinked_skill_file(management, target):
     manager, calls, source = management
     alias = source.parent / "alias"
     alias.mkdir()
     (alias / "SKILL.md").symlink_to(source / "SKILL.md")
-    added = mcp.add_skill("alias", user_id="author", trust_state="trusted")
-    (source / "SKILL.md").write_text(
-        "---\nname: review\ndescription: Review code\n---\nUpdated via alias.\n"
-    )
-
-    synced = mcp.sync_skill(added["id"] if target == "id" else target)
-
-    assert synced["id"] == added["id"]
-    assert [record.id for record in manager.store.list()] == [added["id"]]
-    record = manager.store.get(added["id"])
-    assert record.source_path == str(source / "SKILL.md")
-    assert record.user_id == "author"
-    assert record.metadata["governance"]["trust_state"] == "trusted"
-    assert "Updated via alias." in record.content
-    assert calls == ["add", "sync"]
+    with pytest.raises(ValueError, match="symlink"):
+        mcp.add_skill(target, user_id="author", trust_state="trusted")
+    assert calls == []
+    assert manager.store.list() == []
 
 
 def test_sync_missing_source_marks_existing_record_stale(management):

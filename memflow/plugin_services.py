@@ -13,6 +13,7 @@ from typing import Any
 import httpx
 from qdrant_client import QdrantClient
 
+from memflow.bundles import BundleLimits
 from memflow.manager import MemFlow
 from memflow.plugin_config import PluginSettings
 from memflow.store import DEFAULT_EMBEDDING_MAX_TOKENS, QdrantStore, VectorStore
@@ -189,6 +190,7 @@ class _PluginStore(QdrantStore):
             provision=provision,
             create_with_sparse=False,
             strict_embedding=True,
+            max_request_bytes=settings.qdrant_max_request_bytes,
         )
 
     def _get_collection_info(self) -> Any:
@@ -227,7 +229,15 @@ def create_plugin_manager(
         store = _PluginStore(
             settings, provision=operation == "add", collection_info=info
         )
-        return MemFlow(store=store, use_env=False, hybrid_search=False, rerank=False)
+        return MemFlow(
+            store=store,
+            use_env=False,
+            hybrid_search=False,
+            rerank=False,
+            bundle_limits=BundleLimits(
+                settings.skill_max_bytes, settings.skill_max_files
+            ),
+        )
     except Exception:
         raise ServiceError(
             "unavailable", "MemFlow skill store is unavailable."

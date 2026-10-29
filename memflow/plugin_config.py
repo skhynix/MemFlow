@@ -12,6 +12,13 @@ from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 from urllib.parse import urlsplit
 
+from memflow.bundles import (
+    DEFAULT_MAX_BYTES,
+    DEFAULT_MAX_FILES,
+    DEFAULT_REQUEST_BYTES,
+    positive_integer,
+)
+
 
 class ConfigurationError(ValueError):
     """A safe diagnostic containing field names, never rejected values."""
@@ -57,6 +64,10 @@ class PluginSettings:
     qdrant_api_key: str = field(default="", repr=False)
     embedding_api_key: str = field(default="", repr=False)
 
+    skill_max_bytes: int = DEFAULT_MAX_BYTES
+    skill_max_files: int = DEFAULT_MAX_FILES
+    qdrant_max_request_bytes: int = DEFAULT_REQUEST_BYTES
+
     @classmethod
     def from_values(cls, values: Mapping[str, str]) -> PluginSettings:
         collection = values.get("qdrant_collection", "memflow_skills")
@@ -82,6 +93,14 @@ class PluginSettings:
             if not isinstance(value, str) or any(ord(c) < 32 for c in value):
                 raise ConfigurationError(f"{name} must be a single-line string.")
             keys[name] = value
+        limits = {}
+        for name in ("skill_max_bytes", "skill_max_files", "qdrant_max_request_bytes"):
+            try:
+                limits[name] = positive_integer(
+                    values.get(name, cls.__dataclass_fields__[name].default), name
+                )
+            except ValueError as exc:
+                raise ConfigurationError(str(exc)) from None
         return cls(
             qdrant_url=_url(values, "qdrant_url"),
             qdrant_collection=collection,
@@ -89,6 +108,7 @@ class PluginSettings:
             embedding_model=_required(values, "embedding_model"),
             embedding_dimensions=dimensions,
             **keys,
+            **limits,
         )
 
     @classmethod
