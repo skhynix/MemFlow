@@ -453,3 +453,75 @@ def test_sync_skill_missing_source_returns_stale_without_reindexing(tmp_path):
 
     assert restored["event"] == "SYNC_SKILL"
     assert "stale" not in restored_record.metadata["skill"]
+
+
+def test_path_sync_fetches_full_record_before_stale_write(tmp_path):
+    from dataclasses import replace
+
+    from memflow.store import _validate_skill_input
+
+    class ProjectingStore(FakeSkillStore):
+        def list(self, user_id=None):
+            return [
+                replace(record, bundle=None, bundle_loaded=False)
+                for record in super().list(user_id)
+            ]
+
+        def add(self, record):
+            _validate_skill_input(record)
+            return super().add(record)
+
+    root = tmp_path / "skill"
+    root.mkdir()
+    source = root / "SKILL.md"
+    source.write_text("# Skill")
+    (root / "resource").write_bytes(b"preserved")
+    manager = MemFlow(store=ProjectingStore(), use_env=False)
+    added = manager.add_skill(root)
+    before = manager.store.get(added["id"]).bundle
+    source.unlink()
+    assert manager.sync_skill(root)["status"] == "stale"
+    assert manager.store.get(added["id"]).bundle == before
+
+
+@pytest.mark.parametrize("missing_path", [False, True])
+def test_stale_sync_preserves_concurrent_replacement(tmp_path, missing_path):
+    from copy import deepcopy
+
+    class InterleavingStore(FakeSkillStore):
+        newer = None
+
+        def get(self, skill_id):
+            snapshot = deepcopy(super().get(skill_id))
+            if self.newer is not None and snapshot is not None:
+                super().add(self.newer)
+                self.newer = None
+            return snapshot
+
+    source = tmp_path / "SKILL.md"
+    source.write_text("# V1")
+    (tmp_path / "resource").write_bytes(b"V1")
+    v1 = load_skill(tmp_path)
+    source.write_text("# V2")
+    (tmp_path / "resource").write_bytes(b"V2")
+    v2 = load_skill(tmp_path)
+    v2.id = v1.id
+    v2.metadata["governance"]["trust_state"] = "blocked"
+    v2.metadata["skill"]["concurrent_field"] = "preserve"
+    v2.metadata["other"] = {"concurrent": True}
+    source.unlink()
+    if missing_path:
+        v1.source_path = None
+    store = InterleavingStore()
+    store.add(v1)
+    store.newer = v2
+    manager = MemFlow(store=store, use_env=False)
+    assert manager.sync_skill(v1.id)["status"] == "stale"
+    current = store.get(v1.id)
+    assert current.bundle == v2.bundle
+    assert current.content == v2.content
+    assert current.metadata["governance"]["trust_state"] == "blocked"
+    assert current.metadata["skill"]["concurrent_field"] == "preserve"
+    assert current.metadata["other"] == {"concurrent": True}
+    assert current.metadata["skill"]["stale"] is True
+

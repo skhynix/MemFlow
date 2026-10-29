@@ -67,7 +67,9 @@ def skill_search_text(record: SkillRecord) -> str:
         skill.get("relative_path", ""),
         _markdown_body_without_frontmatter(record.content),
     ]
-    return "\n".join(str(part) for part in parts if part)
+    # Preserve original file bytes on the record while retaining the indexing
+    # path's NUL cleanup for embedding, sparse retrieval, and reranking.
+    return "\n".join(str(part) for part in parts if part).replace("\x00", "")
 
 
 @dataclass

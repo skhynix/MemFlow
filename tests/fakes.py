@@ -3,6 +3,9 @@
 
 """Small test stores with explicit search responses; no retrieval algorithm."""
 
+from copy import deepcopy
+from dataclasses import replace
+
 from memflow.models import SearchResult, SkillRecord
 from memflow.store import BaseStore
 
@@ -35,6 +38,18 @@ class FakeSkillStore(BaseStore):
 
     def get(self, id):
         return self.records.get(id)
+
+    def mark_skill_stale(self, id, warnings):
+        record = self.records[id]
+        metadata = deepcopy(record.metadata)
+        for key, fields in (
+            ("skill", {"stale": True}),
+            ("governance", {"warnings": warnings}),
+        ):
+            if not isinstance(metadata.get(key), dict):
+                metadata[key] = {}
+            metadata[key].update(deepcopy(fields))
+        self.records[id] = replace(record, metadata=metadata)
 
     def delete(self, id):
         if isinstance(id, list):

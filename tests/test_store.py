@@ -15,6 +15,7 @@ import pytest
 from memflow.models import SkillRecord
 from memflow.store import (
     QdrantStore,
+    RequestSizeError,
     VectorStore,
     _id_to_uuid,
 )
@@ -416,6 +417,8 @@ class TestQdrantStore:
 
         store = object.__new__(QdrantStore)
         store._client = MagicMock()
+        store._client.upsert.return_value = SimpleNamespace(status="completed")
+        store._max_request_bytes = 33554432
         store._collection_name = "test_collection"
         store._named_schema = False
         store._sparse_enabled = False
@@ -579,6 +582,8 @@ def _make_bare_qdrant_store(sparse_enabled: bool) -> QdrantStore:
     store._named_schema = sparse_enabled
     store._sparse_enabled = sparse_enabled
     store._client = MagicMock()
+    store._client.upsert.return_value = SimpleNamespace(status="completed")
+    store._max_request_bytes = 33554432
     store._client.query_points.return_value = SimpleNamespace(points=[])
     return store
 
@@ -909,6 +914,8 @@ class TestQdrantStoreHybrid:
         store._named_schema = True
         store._sparse_enabled = True
         store._client = MagicMock()
+        store._client.upsert.return_value = SimpleNamespace(status="completed")
+        store._max_request_bytes = 33554432
         record = SkillRecord(title="t", content="c")
         sparse = models.SparseVector(indices=[1, 2], values=[1.0, 2.0])
 
@@ -1069,3 +1076,237 @@ class TestBaseStoreBulkDefaults:
         assert store.count(user_id="u") == 1
         assert store.list_ids(user_id="u") == ["a"]
         assert store.delete_many(["a", "missing"]) == 1
+
+
+@pytest.fixture
+def bundle_store(tmp_path):
+    from memflow.skills import load_skill
+
+    (tmp_path / "SKILL.md").write_bytes(b"# Body\x00\r\n")
+    (tmp_path / "binary").write_bytes(b"AUXILIARY_ONLY_MARKER\x00\xff")
+    record = load_skill(tmp_path)
+    store = object.__new__(QdrantStore)
+    store._client = MagicMock()
+    store._client.upsert.return_value = SimpleNamespace(status="completed")
+    store._collection_name = "isolated_test"
+    store._named_schema = False
+    store._sparse_enabled = False
+    store._max_request_bytes = 33554432
+    store._compute_emb = MagicMock(return_value=[1.0, 0.0])
+    store._compute_emb_async = AsyncMock(return_value=[1.0, 0.0])
+    store._compute_embs_batch = MagicMock(return_value=[[1.0, 0.0]])
+    store._compute_embs_batch_async = AsyncMock(return_value=[[1.0, 0.0]])
+    return store, record
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_bundle_round_trip_all_write_paths(bundle_store, asynchronous, batch):
+    import asyncio
+
+    from memflow.bundles import validate_bundle
+
+    store, record = bundle_store
+    records = [record] if batch else record
+    result = (
+        asyncio.run(store.add_async(records)) if asynchronous else store.add(records)
+    )
+    assert result == 1
+    kwargs = store._client.upsert.call_args.kwargs
+    assert kwargs["wait"] is True
+    point = kwargs["points"][0]
+    restored = store._point_to_skill(point, bundle_loaded=True)
+    assert restored.bundle_loaded is True
+    assert restored.bundle == record.bundle
+    assert restored.content == record.content
+    validate_bundle(restored.bundle, restored.content)
+    for method in (
+        store._compute_emb,
+        store._compute_emb_async,
+        store._compute_embs_batch,
+        store._compute_embs_batch_async,
+    ):
+        assert "AUXILIARY_ONLY_MARKER" not in repr(method.call_args_list)
+        assert "\\x00" not in repr(method.call_args_list)
+
+
+def test_projected_records_cannot_erase_bundles(bundle_store):
+    store, record = bundle_store
+    projected = store._point_to_skill(
+        SimpleNamespace(id=record.id, payload={"id": record.id})
+    )
+    assert projected.bundle is None and not projected.bundle_loaded
+    with pytest.raises(ValueError, match="projected"):
+        store.add(projected)
+    store._client.upsert.assert_not_called()
+    store._compute_emb.assert_not_called()
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_request_budget_counts_encoded_envelope(bundle_store, asynchronous, batch):
+    import asyncio
+
+    from qdrant_client import models
+    from qdrant_client.http.api.points_api import jsonable_encoder
+
+    store, record = bundle_store
+    store.add(record)
+    point = store._client.upsert.call_args.kwargs["points"][0]
+    size = len(jsonable_encoder(models.PointsList(points=[point])).encode("utf-8"))
+    store._max_request_bytes = size
+    assert store.add(record) == 1
+    store._max_request_bytes = size - 1
+    store._client.upsert.reset_mock()
+    with pytest.raises(RequestSizeError, match="max_request_bytes"):
+        if asynchronous:
+            asyncio.run(store.add_async([record] if batch else record))
+        else:
+            store.add([record] if batch else record)
+    store._client.upsert.assert_not_called()
+
+
+@pytest.mark.parametrize("status", ["acknowledged", "clock_rejected"])
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_incomplete_writes_do_not_report_success(
+    bundle_store, status, asynchronous, batch
+):
+    import asyncio
+
+    store, record = bundle_store
+    store._client.upsert.return_value = SimpleNamespace(status=status)
+    with pytest.raises(RuntimeError, match="confirm"):
+        if asynchronous:
+            asyncio.run(store.add_async([record] if batch else record))
+        else:
+            store.add([record] if batch else record)
+
+
+@pytest.mark.parametrize("asynchronous", [False, True])
+@pytest.mark.parametrize("batch", [False, True])
+def test_failed_write_does_not_retry_partial_bundle(bundle_store, asynchronous, batch):
+    import asyncio
+
+    store, record = bundle_store
+    store._client.upsert.side_effect = TimeoutError("unknown remote result")
+    with pytest.raises(TimeoutError):
+        if asynchronous:
+            asyncio.run(store.add_async([record] if batch else record))
+        else:
+            store.add([record] if batch else record)
+    assert store._client.upsert.call_count == 1
+
+
+def test_async_batch_waits_for_submitted_writes_before_raising(bundle_store):
+    import asyncio
+    import threading
+    import time
+    from dataclasses import replace
+
+    store, record = bundle_store
+    second_started = threading.Event()
+    second_finished = threading.Event()
+    store._compute_embs_batch_async.return_value *= 2
+
+    def upsert(item, *args):
+        if item.id == record.id:
+            assert second_started.wait(timeout=5)
+            raise TimeoutError("unknown remote result")
+        second_started.set()
+        time.sleep(0.05)
+        second_finished.set()
+
+    store._upsert_point = upsert
+
+    async def scenario():
+        with pytest.raises(TimeoutError, match="unknown remote result"):
+            await store.add_async([record, replace(record, id="second")])
+        assert second_finished.is_set()
+
+    asyncio.run(scenario())
+
+
+def test_full_legacy_record_is_not_a_discovery_projection(bundle_store):
+    store, record = bundle_store
+    point = SimpleNamespace(id=record.id, payload={"id": record.id, "content": "old"})
+    store._client.retrieve.return_value = [point]
+    full = store.get(record.id)
+    assert full.bundle is None and full.bundle_loaded
+    projected = store._point_to_skill(point)
+    assert projected.bundle is None and not projected.bundle_loaded
+
+
+def test_stale_metadata_uses_nested_patches_without_replacing_data(bundle_store):
+    store, record = bundle_store
+    store._client.batch_update_points.return_value = [
+        SimpleNamespace(status="completed"),
+        SimpleNamespace(status="completed"),
+    ]
+    store.mark_skill_stale(record.id, ["missing source"])
+    kwargs = store._client.batch_update_points.call_args.kwargs
+    assert kwargs["wait"] is True
+    assert [
+        (op.set_payload.key, op.set_payload.payload)
+        for op in kwargs["update_operations"]
+    ] == [
+        ("metadata.skill", {"stale": True}),
+        ("metadata.governance", {"warnings": ["missing source"]}),
+    ]
+    store._client.upsert.assert_not_called()
+    store._compute_emb.assert_not_called()
+
+
+@pytest.mark.parametrize("statuses", [["completed", "acknowledged"], ["completed"]])
+def test_stale_metadata_requires_every_update_to_complete(bundle_store, statuses):
+    store, record = bundle_store
+    store._client.batch_update_points.return_value = [
+        SimpleNamespace(status=status) for status in statuses
+    ]
+    with pytest.raises(RuntimeError, match="metadata write completed"):
+        store.mark_skill_stale(record.id, ["missing source"])
+
+
+def test_stale_metadata_respects_request_budget(bundle_store):
+    store, record = bundle_store
+    store._max_request_bytes = 1
+    with pytest.raises(RequestSizeError):
+        store.mark_skill_stale(record.id, ["missing source"])
+    store._client.batch_update_points.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["dense", "sparse", "hybrid", "hybrid-empty"])
+def test_hybrid_projections_exclude_bundle(mode):
+    from qdrant_client import models
+
+    from memflow.store import DISCOVERY_PAYLOAD
+
+    store = _make_bare_qdrant_store(sparse_enabled=True)
+    sparse = (
+        None
+        if mode == "hybrid-empty"
+        else models.SparseVector(indices=[1], values=[1.0])
+    )
+    store._compute_sparse = MagicMock(return_value=sparse)
+    store.search_hybrid("query", mode=mode.split("-")[0], dense_emb=[1.0, 0.0])
+    assert (
+        store._client.query_points.call_args.kwargs["with_payload"] == DISCOVERY_PAYLOAD
+    )
+    assert "bundle" not in DISCOVERY_PAYLOAD
+
+
+def test_dense_list_and_exact_get_projections(bundle_store):
+    from memflow.store import DISCOVERY_PAYLOAD
+
+    store, record = bundle_store
+    store._client.query_points.return_value = SimpleNamespace(points=[])
+    store._client.scroll.return_value = ([], None)
+    store._search_with_emb([1.0, 0.0], top_k=1)
+    assert (
+        store._client.query_points.call_args.kwargs["with_payload"] == DISCOVERY_PAYLOAD
+    )
+    store.list()
+    assert store._client.scroll.call_args.kwargs["with_payload"] == DISCOVERY_PAYLOAD
+    store._client.retrieve.return_value = []
+    store.get(record.id)
+    assert store._client.retrieve.call_args.kwargs["with_payload"] is True

@@ -282,7 +282,10 @@ class MemFlow:
             resolved = _skill_source_candidate(path)
             for record in self.store.list():
                 if record.kind == "skill" and record.source_path == resolved:
-                    existing = record
+                    # Discovery records omit bundle bytes and cannot replace a point.
+                    existing = self.store.get(record.id)
+                    if existing is None:
+                        raise ValueError("Skill disappeared during sync lookup")
                     break
         if existing is not None:
             if not existing.source_path:
@@ -291,7 +294,9 @@ class MemFlow:
                 )
                 stale_record, metadata_updated = _mark_stale_skill(existing, warning)
                 if metadata_updated:
-                    self.store.add(stale_record)
+                    self.store.mark_skill_stale(
+                        existing.id, stale_record.metadata["governance"]["warnings"]
+                    )
                 return _skill_api_payload(
                     stale_record,
                     "STALE_SYNC_SKILL",
@@ -304,7 +309,9 @@ class MemFlow:
                 warning = f"SKILL.md source file is missing: {path}"
                 stale_record, metadata_updated = _mark_stale_skill(existing, warning)
                 if metadata_updated:
-                    self.store.add(stale_record)
+                    self.store.mark_skill_stale(
+                        existing.id, stale_record.metadata["governance"]["warnings"]
+                    )
                 return _skill_api_payload(
                     stale_record,
                     "STALE_SYNC_SKILL",

@@ -156,6 +156,7 @@ def add_skill(
     from memflow.bundles import BundleLimits
     from memflow.manager import _skill_api_payload
     from memflow.skills import load_skill
+    from memflow.store import RequestSizeError
 
     project = session_project()
     settings = PluginSettings.from_environment("mcp")
@@ -170,7 +171,7 @@ def add_skill(
     try:
         manager.store.add(record)
         return _skill_api_payload(record, "ADD_SKILL")
-    except ServiceError:
+    except (ServiceError, RequestSizeError):
         raise
     except Exception:
         raise RuntimeError("MemFlow skill import failed.") from None

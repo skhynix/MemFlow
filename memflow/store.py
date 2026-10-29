@@ -76,8 +76,26 @@ def env_flag(name: str, default: str = "off") -> bool:
     return os.getenv(name, default).strip().lower() in ("1", "on", "true", "yes")
 
 
-from memflow.bundles import DEFAULT_REQUEST_BYTES, positive_integer  # noqa: E402
+from memflow.bundles import (  # noqa: E402
+    DEFAULT_REQUEST_BYTES,
+    positive_integer,
+    validate_bundle,
+)
 from memflow.models import SearchResult, SkillRecord, skill_search_text  # noqa: E402
+
+DISCOVERY_PAYLOAD = [
+    "id",
+    "user_id",
+    "title",
+    "content",
+    "category",
+    "tags",
+    "kind",
+    "source_path",
+    "metadata",
+    "created_at",
+    "updated_at",
+]
 
 logger = logging.getLogger(__name__)
 
@@ -111,6 +129,16 @@ def _validate_skill_input(skill: SkillRecord | list[SkillRecord]) -> None:
         if not isinstance(record, SkillRecord):
             raise TypeError("expected a skill record or list of skill records")
         _validate_skill_kind(record.kind)
+        if not record.bundle_loaded:
+            raise ValueError(
+                "Cannot replace a projected skill; fetch the full record first"
+            )
+        if record.bundle is not None:
+            validate_bundle(record.bundle, record.content)
+
+
+class RequestSizeError(ValueError):
+    """A safe diagnostic for the locally enforced serialized request budget."""
 
 
 class BaseStore(ABC):
@@ -143,6 +171,10 @@ class BaseStore(ABC):
 
     @abstractmethod
     def list(self, user_id: str | None = None) -> list[SkillRecord]: ...
+
+    def mark_skill_stale(self, id: str, warnings: list[str]) -> None:
+        """Update source-status fields without replacing stored skill data."""
+        raise NotImplementedError("This store does not support stale metadata updates")
 
     # Lightweight bulk helpers. Defaults inherit the cost of ``list``/
     # ``delete`` (including their error handling), so correctness holds on
@@ -790,14 +822,12 @@ class VectorStore(BaseStore):
 
     @staticmethod
     def _sanitize_content(record: SkillRecord) -> SkillRecord:
-        """Strip NUL bytes from content so backend payload JSON accepts it.
+        """Keep text-corpus sanitation separate from exact file snapshots.
 
-        NUL (0x00) characters break JSON serialization. Some upstream corpora
-        embed control bytes (e.g. in directory-tree blocks) that must be
-        removed before storage and embedding so both paths see the same
-        cleaned text.
+        JSON can escape NUL bytes. Bundled Markdown must remain byte-equivalent
+        to SKILL.md, while text-only benchmark records keep their existing cleanup.
         """
-        if "\x00" in record.content:
+        if record.bundle is None and "\x00" in record.content:
             return replace(record, content=record.content.replace("\x00", ""))
         return record
 
@@ -1119,7 +1149,9 @@ class QdrantStore(VectorStore):
     # CRUD operations
     # ------------------------------------------------------------------
 
-    def _point_to_skill(self, point: Any) -> SkillRecord:
+    def _point_to_skill(
+        self, point: Any, *, bundle_loaded: bool = False
+    ) -> SkillRecord:
         """Convert a Qdrant point to a SkillRecord object."""
         payload = point.payload or {}
 
@@ -1148,6 +1180,8 @@ class QdrantStore(VectorStore):
             kind=payload.get("kind", "skill"),
             source_path=payload.get("source_path"),
             metadata=metadata,
+            bundle=payload.get("bundle"),
+            bundle_loaded=bundle_loaded,
             created_at=payload.get("created_at", ""),
             updated_at=payload.get("updated_at", payload.get("created_at", "")),
         )
@@ -1164,7 +1198,9 @@ class QdrantStore(VectorStore):
         """
         from qdrant_client import models
 
+        _validate_skill_input(record)
         payload = {
+            "bundle": record.bundle,
             "id": record.id,
             "user_id": record.user_id,
             "title": record.title,
@@ -1189,7 +1225,51 @@ class QdrantStore(VectorStore):
             id=_id_to_uuid(record.id), vector=vector, payload=payload
         )
 
-        self._client.upsert(collection_name=self._collection_name, points=[point])
+        self._check_request_size(models.PointsList(points=[point]))
+        result = self._client.upsert(
+            collection_name=self._collection_name, points=[point], wait=True
+        )
+        if result.status != models.UpdateStatus.COMPLETED:
+            raise RuntimeError("Qdrant did not confirm the skill write completed")
+
+    def _check_request_size(self, request: Any) -> None:
+        # Include the pinned client's actual REST request envelope and encoder.
+        from qdrant_client.http.api.points_api import jsonable_encoder
+
+        size = len(jsonable_encoder(request).encode("utf-8"))
+        if size > self._max_request_bytes:
+            raise RequestSizeError(
+                f"Serialized Qdrant request is {size} bytes; "
+                f"exceeds max_request_bytes={self._max_request_bytes}"
+            )
+
+    def mark_skill_stale(self, id: str, warnings: list[str]) -> None:
+        """Patch only source-status fields, preserving concurrent skill writes."""
+        from qdrant_client import models
+
+        operations = [
+            models.SetPayloadOperation(
+                set_payload=models.SetPayload(
+                    points=[_id_to_uuid(id)],
+                    key=key,
+                    payload=payload,
+                )
+            )
+            for key, payload in (
+                ("metadata.skill", {"stale": True}),
+                ("metadata.governance", {"warnings": warnings}),
+            )
+        ]
+        self._check_request_size(models.UpdateOperations(operations=operations))
+        results = self._client.batch_update_points(
+            collection_name=self._collection_name,
+            update_operations=operations,
+            wait=True,
+        )
+        if len(results) != len(operations) or any(
+            result.status != models.UpdateStatus.COMPLETED for result in results
+        ):
+            raise RuntimeError("Qdrant did not confirm the metadata write completed")
 
     def add(
         self,
@@ -1204,6 +1284,9 @@ class QdrantStore(VectorStore):
 
         Returns:
             1 for single, number of inserted skills for batch
+
+        Write failures propagate. Earlier writes in a batch may already be
+        applied; this operation does not provide a transaction across skills.
         """
         _validate_skill_input(skill)
         if isinstance(skill, list):
@@ -1217,12 +1300,9 @@ class QdrantStore(VectorStore):
             )
             num_inserted = 0
             for i, (record, emb) in enumerate(zip(skill, embeddings)):
-                try:
-                    sv = sparse_vecs[i] if sparse_vecs is not None else None
-                    self._upsert_point(record, emb, sparse_vec=sv)
-                    num_inserted += 1
-                except Exception:
-                    pass
+                sv = sparse_vecs[i] if sparse_vecs is not None else None
+                self._upsert_point(record, emb, sparse_vec=sv)
+                num_inserted += 1
             return num_inserted
         else:
             skill = self._sanitize_content(skill)
@@ -1249,6 +1329,9 @@ class QdrantStore(VectorStore):
 
         Returns:
             1 for single, number of inserted skills for batch
+
+        Wait for every submitted write before propagating a batch failure.
+        Some writes may already be applied; a batch is not a transaction.
         """
         _validate_skill_input(skill)
         import asyncio
@@ -1274,17 +1357,17 @@ class QdrantStore(VectorStore):
                 record: SkillRecord, emb: list[float], sv: Any
             ) -> int:
                 async with semaphore:
-                    try:
-                        await asyncio.to_thread(self._upsert_point, record, emb, sv)
-                        return 1
-                    except Exception:
-                        return 0
+                    await asyncio.to_thread(self._upsert_point, record, emb, sv)
+                    return 1
 
             tasks = [
                 insert_single(record, emb, sparse_vecs[i] if sparse_vecs else None)
                 for i, (record, emb) in enumerate(zip(skill, embeddings))
             ]
-            results = await asyncio.gather(*tasks)
+            results = await asyncio.gather(*tasks, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException):
+                    raise result
             return sum(results)
         else:
             skill = self._sanitize_content(skill)
@@ -1318,7 +1401,7 @@ class QdrantStore(VectorStore):
             using=dense_using,
             query_filter=query_filter,
             limit=top_k,
-            with_payload=True,
+            with_payload=DISCOVERY_PAYLOAD,
             with_vectors=False,
         )
 
@@ -1450,7 +1533,7 @@ class QdrantStore(VectorStore):
                 query_filter=query_filter,
                 search_params=params,
                 limit=rrf_top_k,
-                with_payload=True,
+                with_payload=DISCOVERY_PAYLOAD,
                 with_vectors=False,
             )
         elif mode == "sparse":
@@ -1468,7 +1551,7 @@ class QdrantStore(VectorStore):
                 # index ignores it (same reasoning as the sparse prefetch in
                 # hybrid mode below).
                 limit=rrf_top_k,
-                with_payload=True,
+                with_payload=DISCOVERY_PAYLOAD,
                 with_vectors=False,
             )
         elif mode == "hybrid":
@@ -1491,7 +1574,7 @@ class QdrantStore(VectorStore):
                     query_filter=query_filter,
                     search_params=params,
                     limit=rrf_top_k,
-                    with_payload=True,
+                    with_payload=DISCOVERY_PAYLOAD,
                     with_vectors=False,
                 )
                 return [
@@ -1533,7 +1616,7 @@ class QdrantStore(VectorStore):
                 prefetch=prefetch,
                 query_filter=query_filter,
                 limit=rrf_top_k,
-                with_payload=True,
+                with_payload=DISCOVERY_PAYLOAD,
                 with_vectors=False,
             )
         else:
@@ -1682,21 +1765,16 @@ class QdrantStore(VectorStore):
             return result
 
     def get(self, id: str) -> SkillRecord | None:
-        """Get a stored record by ID."""
-        try:
-            points = self._client.retrieve(
-                collection_name=self._collection_name,
-                ids=[_id_to_uuid(id)],
-                with_payload=True,
-                with_vectors=False,
-            )
-        except Exception:
-            return None
-
+        """Get the full stored record by exact ID; propagate retrieval failures."""
+        points = self._client.retrieve(
+            collection_name=self._collection_name,
+            ids=[_id_to_uuid(id)],
+            with_payload=True,
+            with_vectors=False,
+        )
         if not points:
             return None
-
-        return self._point_to_skill(points[0])
+        return self._point_to_skill(points[0], bundle_loaded=True)
 
     def delete(
         self,
@@ -1742,7 +1820,7 @@ class QdrantStore(VectorStore):
                 scroll_filter=query_filter,
                 limit=SCROLL_PAGE_LIMIT,
                 offset=offset,
-                with_payload=True,
+                with_payload=DISCOVERY_PAYLOAD,
                 with_vectors=False,
             )
             all_points.extend(results)

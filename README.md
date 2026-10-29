@@ -389,3 +389,14 @@ do not bound traversal work for trees containing many empty directories.
 a separate serialized request budget, defaulting to 32 MiB. Match it to the
 Qdrant deployment: Base64, JSON, vectors and metadata add overhead beyond source
 bytes. Passing a client budget check does not guarantee server acceptance.
+
+Each complete file bundle is stored in the same Qdrant point as its instructions.
+Dense and hybrid search and list operations explicitly omit bundle bytes; search
+text and reranker input still use only the existing body and metadata. Projected
+records have `bundle_loaded=False` and cannot be used in replacement writes.
+Use `store.get(id)` to fetch a complete record before changing and saving it.
+Writes wait for Qdrant to confirm completion. A timeout is an error with an
+unknown remote outcome; MemFlow does not retry a reduced file set.
+Single and batch writes propagate failures. A failed batch can have applied
+some records; it does not roll them back. Async batches wait for all submitted
+writes before reporting a failure.

@@ -381,3 +381,27 @@ def test_catalog_status_does_not_initialize_services(tmp_path, monkeypatch):
         tmp_path / ".claude/settings.local.json"
     )
     assert not (tmp_path / ".memflow").exists()
+
+
+def test_add_reports_request_budget_without_unmasking_backend_errors(
+    management, monkeypatch
+):
+    from memflow.store import RequestSizeError
+
+    manager, _, _ = management
+
+    def reject_budget(record):
+        raise RequestSizeError(
+            "Serialized Qdrant request is 2000 bytes; exceeds max_request_bytes=1000"
+        )
+
+    monkeypatch.setattr(manager.store, "add", reject_budget)
+    with pytest.raises(RequestSizeError, match="max_request_bytes=1000"):
+        mcp.add_skill("review")
+
+    def reject_backend(record):
+        raise ValueError("private backend detail")
+
+    monkeypatch.setattr(manager.store, "add", reject_backend)
+    with pytest.raises(RuntimeError, match="^MemFlow skill import failed[.]$"):
+        mcp.add_skill("review")
