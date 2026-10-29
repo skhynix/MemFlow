@@ -395,7 +395,7 @@ def test_memflow_skill_api_add_search_get_list_and_sync(tmp_path):
 
     assert unchanged["event"] == "NOOP_SYNC_SKILL"
     assert unchanged["status"] == "noop"
-    assert unchanged["reason"] == "sha256_unchanged"
+    assert unchanged["reason"] == "bundle_unchanged"
     assert unchanged["sha256"] == added["sha256"]
     assert unchanged_record.updated_at == initial_updated_at
     assert unchanged_record.metadata["index"]["indexed_at"] == initial_indexed_at
@@ -525,3 +525,131 @@ def test_stale_sync_preserves_concurrent_replacement(tmp_path, missing_path):
     assert current.metadata["other"] == {"concurrent": True}
     assert current.metadata["skill"]["stale"] is True
 
+
+@pytest.mark.parametrize(
+    "change", ["add", "modify", "delete", "executable", "mkdir", "rmdir"]
+)
+def test_sync_detects_resource_only_changes(tmp_path, change):
+    (tmp_path / "SKILL.md").write_bytes(b"# Unchanged\r\n")
+    resource = tmp_path / "resource"
+    resource.write_bytes(b"original")
+    (tmp_path / "empty").mkdir()
+    manager = MemFlow(store=FakeSkillStore(), use_env=False)
+    added = manager.add_skill(tmp_path, user_id="author", trust_state="trusted")
+    before = manager.store.get(added["id"])
+    if change == "add":
+        (tmp_path / "new").write_bytes(b"new")
+    elif change == "modify":
+        resource.write_bytes(b"modified")
+    elif change == "delete":
+        resource.unlink()
+    elif change == "executable":
+        resource.chmod(0o755)
+    elif change == "mkdir":
+        (tmp_path / "new-dir").mkdir()
+    else:
+        (tmp_path / "empty").rmdir()
+    result = manager.sync_skill(added["id"])
+    after = manager.store.get(added["id"])
+    assert result["event"] == "SYNC_SKILL"
+    assert result["bundle_digest"] != added["bundle_digest"]
+    assert after.content == before.content
+    assert after.created_at == before.created_at
+    assert after.user_id == "author"
+    assert after.metadata["governance"] == before.metadata["governance"]
+    assert manager.sync_skill(added["id"])["status"] == "noop"
+
+
+def test_sync_collection_and_write_failures_preserve_stored_bundle(
+    tmp_path, monkeypatch
+):
+    from memflow.bundles import BundleLimits
+
+    (tmp_path / "SKILL.md").write_text("# Skill")
+    manager = MemFlow(store=FakeSkillStore(), use_env=False)
+    added = manager.add_skill(tmp_path)
+    before = manager.store.get(added["id"])
+    (tmp_path / "too-large").write_bytes(b"0123456789")
+    manager.bundle_limits = BundleLimits(8, 1000)
+    with pytest.raises(ValueError, match="max_bytes"):
+        manager.sync_skill(added["id"])
+    assert manager.store.get(added["id"]) is before
+    manager.bundle_limits = BundleLimits()
+    monkeypatch.setattr(
+        manager.store,
+        "add",
+        lambda record: (_ for _ in ()).throw(TimeoutError("unknown remote outcome")),
+    )
+    with pytest.raises(TimeoutError):
+        manager.sync_skill(added["id"])
+    assert manager.store.get(added["id"]) is before
+
+
+def test_noop_sync_does_not_write(tmp_path, monkeypatch):
+    (tmp_path / "SKILL.md").write_text("# Skill")
+    manager = MemFlow(store=FakeSkillStore(), use_env=False)
+    added = manager.add_skill(tmp_path)
+
+    def unexpected(record):
+        pytest.fail("Unchanged bundle must not be saved")
+
+    monkeypatch.setattr(manager.store, "add", unexpected)
+    assert manager.sync_skill(added["id"])["status"] == "noop"
+
+
+@pytest.mark.parametrize(
+    "bundle",
+    [
+        {},
+        [],
+        "broken",
+        {"digest": None},
+        {"digest": 1},
+        {"digest": "bad"},
+        {"digest": "g" * 64},
+    ],
+)
+@pytest.mark.parametrize("source_state", ["present", "missing", "unknown"])
+def test_sync_rejects_invalid_digest_before_any_update(
+    tmp_path, monkeypatch, bundle, source_state
+):
+    source = tmp_path / "SKILL.md"
+    source.write_text("# Skill")
+    manager = MemFlow(store=FakeSkillStore(), use_env=False)
+    added = manager.add_skill(tmp_path)
+    record = manager.store.get(added["id"])
+    record.bundle = bundle
+    if source_state == "missing":
+        source.unlink()
+    elif source_state == "unknown":
+        record.source_path = None
+
+    def unexpected(*args):
+        pytest.fail("An invalid stored digest must fail before any update")
+
+    monkeypatch.setattr(manager.store, "add", unexpected)
+    monkeypatch.setattr(manager.store, "mark_skill_stale", unexpected)
+    with pytest.raises(ValueError, match="Invalid skill bundle digest; re-register"):
+        manager.sync_skill(added["id"])
+    assert manager.store.get(added["id"]) is record
+
+
+@pytest.mark.parametrize("direct_file", [False, True])
+def test_path_sync_rejects_skill_link_without_updating_its_target(
+    tmp_path, direct_file
+):
+    manager = MemFlow(store=FakeSkillStore(), use_env=False)
+    roots = [tmp_path / "a", tmp_path / "b"]
+    ids = []
+    for root in roots:
+        root.mkdir()
+        (root / "SKILL.md").write_text("# Skill")
+        (root / "data").write_text("old")
+        ids.append(manager.add_skill(root)["id"])
+    before = [manager.store.get(identifier) for identifier in ids]
+    (roots[0] / "SKILL.md").unlink()
+    (roots[0] / "SKILL.md").symlink_to(roots[1] / "SKILL.md")
+    (roots[1] / "data").write_text("new")
+    with pytest.raises(ValueError, match="symlink"):
+        manager.sync_skill(roots[0] / "SKILL.md" if direct_file else roots[0])
+    assert [manager.store.get(identifier) for identifier in ids] == before

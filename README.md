@@ -400,3 +400,12 @@ unknown remote outcome; MemFlow does not retry a reduced file set.
 Single and batch writes propagate failures. A failed batch can have applied
 some records; it does not roll them back. Async batches wait for all submitted
 writes before reporting a failure.
+
+`sync_skill` compares the full bundle digest, so resource additions, edits,
+deletions, executable flag changes and empty directory changes trigger updates
+without requiring a Markdown edit. An unchanged bundle skips the write. A missing
+source is marked stale while its stored files remain available; collection
+failures leave the stored set intact.
+Stale marking patches only the stale flag and governance warnings, leaving
+concurrent bundle, content, vector, and unrelated metadata changes intact.
+These field updates do not provide a transaction or an atomic warning append.

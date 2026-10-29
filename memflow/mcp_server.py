@@ -186,6 +186,8 @@ def sync_skill(path_or_id: str) -> dict[str, Any]:
     Retain stored user, source, and trust semantics. Never provision a collection
     or indexes, import a missing ID, or run as automatic error recovery.
     """
+    from memflow.manager import _skill_source_candidate
+
     project = session_project()
     manager = create_plugin_manager(
         PluginSettings.from_environment("mcp"), operation="sync"
@@ -193,15 +195,12 @@ def sync_skill(path_or_id: str) -> dict[str, Any]:
     try:
         existing = manager.store.get(path_or_id)
         if existing is None:
-            path = source_path(path_or_id, project)
-            if path.name != "SKILL.md":
-                path /= "SKILL.md"
-            path = path.resolve()
+            path = _skill_source_candidate(source_path(path_or_id, project))
             existing = next(
                 (
                     record
                     for record in manager.list_skills()
-                    if record.source_path == str(path)
+                    if record.source_path == path
                 ),
                 None,
             )

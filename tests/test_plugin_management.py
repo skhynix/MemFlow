@@ -405,3 +405,21 @@ def test_add_reports_request_budget_without_unmasking_backend_errors(
     monkeypatch.setattr(manager.store, "add", reject_backend)
     with pytest.raises(RuntimeError, match="^MemFlow skill import failed[.]$"):
         mcp.add_skill("review")
+
+
+@pytest.mark.parametrize("target", ["review", "review/SKILL.md"])
+def test_mcp_path_sync_rejects_skill_link_before_redirecting(management, target):
+    manager, _, source = management
+    a = mcp.add_skill("review")
+    other = source.parent / "other"
+    other.mkdir()
+    (other / "SKILL.md").write_text("# Other")
+    (other / "data").write_text("old")
+    b = mcp.add_skill("other")
+    before = [manager.store.get(item["id"]) for item in (a, b)]
+    (source / "SKILL.md").unlink()
+    (source / "SKILL.md").symlink_to(other / "SKILL.md")
+    (other / "data").write_text("new")
+    with pytest.raises(ValueError, match="symlink"):
+        mcp.sync_skill(target)
+    assert [manager.store.get(item["id"]) for item in (a, b)] == before

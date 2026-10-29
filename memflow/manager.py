@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import copy
-import hashlib
 import logging
 import os
 import threading
@@ -56,6 +55,21 @@ def _env_int(name: str, default: int, minimum: int | None = None) -> int:
     return value
 
 
+def _skill_bundle_digest(bundle: Any) -> str | None:
+    if bundle is None:
+        return None
+    digest = bundle.get("digest") if isinstance(bundle, dict) else None
+    if (
+        not isinstance(digest, str)
+        or len(digest) != 64
+        or any(char not in "0123456789abcdef" for char in digest)
+    ):
+        raise ValueError(
+            "Invalid skill bundle digest; re-register the skill from its source."
+        )
+    return digest
+
+
 def _skill_api_payload(record: SkillRecord, event: str, **extra: object) -> dict:
     skill = record.metadata.get("skill", {})
     if not isinstance(skill, dict):
@@ -72,6 +86,7 @@ def _skill_api_payload(record: SkillRecord, event: str, **extra: object) -> dict
         "title": record.title,
         "kind": record.kind,
         "sha256": skill.get("sha256"),
+        "bundle_digest": _skill_bundle_digest(record.bundle),
         "governance": {
             "trust_state": governance.get("trust_state"),
             "mode": governance.get("mode"),
@@ -83,14 +98,6 @@ def _skill_api_payload(record: SkillRecord, event: str, **extra: object) -> dict
     }
     payload.update(extra)
     return payload
-
-
-def _sha256_path(path: Path) -> str:
-    digest = hashlib.sha256()
-    with path.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def _mark_stale_skill(
@@ -124,9 +131,11 @@ def _mark_stale_skill(
 
 
 def _skill_source_candidate(path: Path) -> str:
-    if path.name == "SKILL.md":
-        return str(path.resolve(strict=False))
-    return str((path / "SKILL.md").resolve(strict=False))
+    source = path if path.name == "SKILL.md" else path / "SKILL.md"
+    if source.is_symlink():
+        raise ValueError("SKILL.md must not be a symlink")
+    # Preserve the requested leaf: resolving it can select another stored skill.
+    return str(source.parent.resolve(strict=False) / source.name)
 
 
 def _load_env_file(env_path: str | None = None) -> None:
@@ -273,7 +282,7 @@ class MemFlow:
         return _skill_api_payload(record, "ADD_SKILL")
 
     def sync_skill(self, path_or_id: str | Path) -> dict:
-        """Refresh a skill record from its canonical SKILL.md source."""
+        """Validate and replace the complete skill root when its bundle changes."""
         existing = self.store.get(str(path_or_id))
         if existing is not None and existing.kind != "skill":
             raise ValueError("sync_skill only supports skill records")
@@ -288,6 +297,7 @@ class MemFlow:
                         raise ValueError("Skill disappeared during sync lookup")
                     break
         if existing is not None:
+            stored_digest = _skill_bundle_digest(existing.bundle)
             if not existing.source_path:
                 warning = (
                     f"Skill source path is missing for stored skill {existing.id}."
@@ -305,7 +315,7 @@ class MemFlow:
                     metadata_updated=metadata_updated,
                 )
             path = Path(existing.source_path)
-            if not path.exists():
+            if not path.exists() and not path.is_symlink():
                 warning = f"SKILL.md source file is missing: {path}"
                 stale_record, metadata_updated = _mark_stale_skill(existing, warning)
                 if metadata_updated:
@@ -321,21 +331,9 @@ class MemFlow:
                 )
 
             stored_skill = existing.metadata.get("skill", {})
-            stored_sha256 = (
-                stored_skill.get("sha256") if isinstance(stored_skill, dict) else None
-            )
-            current_sha256 = _sha256_path(path)
             is_stale = (
                 isinstance(stored_skill, dict) and stored_skill.get("stale") is True
             )
-            if stored_sha256 == current_sha256 and not is_stale:
-                return _skill_api_payload(
-                    existing,
-                    "NOOP_SYNC_SKILL",
-                    status="noop",
-                    reason="sha256_unchanged",
-                )
-
             governance = existing.metadata.get("governance", {})
             if not isinstance(governance, dict):
                 governance = {}
@@ -348,6 +346,17 @@ class MemFlow:
                 trust_state=trust_state,
                 limits=self.bundle_limits,
             )
+            if (
+                stored_digest is not None
+                and stored_digest == record.bundle["digest"]
+                and not is_stale
+            ):
+                return _skill_api_payload(
+                    existing,
+                    "NOOP_SYNC_SKILL",
+                    status="noop",
+                    reason="bundle_unchanged",
+                )
             record.id = existing.id
             record.created_at = existing.created_at
         else:
