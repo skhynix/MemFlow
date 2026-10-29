@@ -220,7 +220,7 @@ def test_mutation_tool_annotations_do_not_claim_read_only_or_idempotent():
         assert tools[name].annotations.destructiveHint is True
         assert tools[name].annotations.idempotentHint is False
         assert "explicit current user request" in tools[name].description
-    for name in ("status", "list_skills", "read_skill", "catalog_status"):
+    for name in ("status", "list_skills", "catalog_status"):
         assert tools[name].annotations.readOnlyHint is True
 
 

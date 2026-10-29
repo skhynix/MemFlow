@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import re
 import signal
 import sys
 import threading
@@ -472,6 +473,8 @@ def _successful_read_name(response: Any, skill_id: str) -> str | None:
         "name",
         "content",
         "trust_mode",
+        "skill_root",
+        "bundle_digest",
     }:
         return None
     if not all(isinstance(value, str) for value in response.values()):
@@ -480,6 +483,12 @@ def _successful_read_name(response: Any, skill_id: str) -> str | None:
         "instruction",
         "data",
     }:
+        return None
+    if (
+        not Path(response["skill_root"]).is_absolute()
+        or "\x00" in response["skill_root"]
+        or not re.fullmatch(r"[0-9a-f]{64}", response["bundle_digest"])
+    ):
         return None
     return response["name"]
 

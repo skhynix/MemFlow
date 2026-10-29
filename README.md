@@ -2,8 +2,10 @@
 
 MemFlow retrieves relevant stored skills for a task in Claude Code. Its plugin
 injects a short catalog of matches, then Claude reads a selected `SKILL.md` by
-exact ID through MCP. Stored skills retain their trust state. Accompanying
-scripts and reference files are not uploaded with the skill text.
+exact ID through MCP. Registration stores the entire skill root in Qdrant. Each
+read restores the latest file set into a new local directory, while returning
+only the Markdown and small metadata fields. Stored skills retain their trust
+state.
 
 ## Install the Claude Code plugin
 
@@ -372,8 +374,13 @@ File-based registration captures the entire skill root, including arbitrary
 nested files, hidden files, binary data, executable flags and empty directories.
 It excludes `.git` entries at every depth, but includes `.gitignore` and ignored
 files. Symlinks and special files fail the entire registration.
-Paths must be canonical relative paths; filenames containing backslashes are
-rejected, including on filesystems that permit them.
+Paths must be canonical UTF-8 relative paths; filenames containing backslashes
+or non-UTF-8 bytes are rejected, including on filesystems that permit them.
+
+The standalone `build_resource_manifest(root_path)` helper retains its existing
+scripts/references/assets discovery behavior without registration limits.
+File-based registration captures the full root and derives its resource metadata
+from that bundle without reading the files again.
 
 The defaults are **10 MiB of original bytes and 1,000 regular files**, including
 `SKILL.md`. These are MemFlow operational limits, not Agent Skills restrictions.
@@ -409,3 +416,32 @@ failures leave the stored set intact.
 Stale marking patches only the stale flag and governance warnings, leaving
 concurrent bundle, content, vector, and unrelated metadata changes intact.
 These field updates do not provide a transaction or an atomic warning append.
+Custom `BaseStore` backends must implement `mark_skill_stale(id, warnings)` as a
+metadata-only update to support missing-source sync. The default raises
+`NotImplementedError`; it never replaces a point with a previously read snapshot.
+
+### Using downloaded skill files
+
+`read_skill(skill_id)` returns `id`, `name`, `trust_mode`, `content`,
+`skill_root` (an absolute local directory) and `bundle_digest`. Resolve relative
+references against `skill_root`, not the original registration path. For a skill
+that contains `scripts/run.sh` and relative dependencies, the host can run:
+
+```sh
+cd /path/from/skill_root
+./scripts/run.sh /absolute/project/output
+```
+
+The agent and host decide whether to execute anything. MemFlow neither executes
+commands nor changes the process working directory. Save outputs to the project
+if they must outlive the download. This path contract targets local stdio MCP.
+
+Every call fetches and validates the full latest set and creates a new directory,
+even for an unchanged skill. Earlier directories remain unchanged by sync and
+later reads, and survive `/clear` while the MCP process lives. Shutdown attempts
+to delete them; forced termination or cleanup failures can leave temporary files.
+There is no aggregate download budget or early eviction during the process
+lifetime; repeated reads increase temporary disk usage.
+Invalid paths, Base64, sizes, hashes, mismatched Markdown or failed writes fail
+the read, and partial directories are cleaned up. Old stored records without a
+bundle are not supported by `read_skill`; re-register from the source explicitly.

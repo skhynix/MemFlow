@@ -142,9 +142,13 @@ def _audit_rows(path):
 
 
 def _captured_tool_input(event="PostToolUse", **overrides):
-    # Claude Code 2.1.220 captures, with session and filesystem paths anonymized.
+    # Claude Code 2.1.220 envelope, with anonymized paths and the bundle response.
     fixture = Path(__file__).parent / "fixtures" / "claude_hooks" / f"{event}.json"
     payload = json.loads(fixture.read_text(encoding="utf-8"))
+    if event == "PostToolUse":
+        response = json.loads(payload["tool_response"])
+        response.update(skill_root="/tmp/memflow-skill-fixture", bundle_digest="a" * 64)
+        payload["tool_response"] = json.dumps(response)
     payload.update(overrides)
     return json.dumps(payload)
 
@@ -3909,3 +3913,68 @@ def test_runtime_cli_rejects_setup_only_options(option):
             stdin=io.StringIO(""),
             stdout=io.StringIO(),
         )
+
+
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("id", "wrong"),
+        ("trust_mode", "blocked"),
+        ("skill_root", "relative"),
+        ("skill_root", ""),
+        ("bundle_digest", "invalid"),
+        ("bundle_digest", None),
+    ],
+)
+def test_bundle_read_contract_rejects_invalid_success_metadata(field, value):
+    response = json.loads(json.loads(_captured_tool_input())["tool_response"])
+    response[field] = value
+    assert claude_hook_module._successful_read_name(response, "skill:probe") is None
+
+
+@pytest.mark.parametrize("source", ["compact", "clear"])
+def test_hook_lifecycle_keeps_downloads_and_rereads_to_new_paths(
+    tmp_path, monkeypatch, source
+):
+    from memflow import mcp_server
+    from memflow.manager import MemFlow
+    from memflow.skill_files import SkillDownloads
+    from tests.fakes import FakeSkillStore
+
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "SKILL.md").write_text("# Skill")
+    manager = MemFlow(store=FakeSkillStore(), use_env=False)
+    added = manager.add_skill(root)
+    config_path = _read_tracking_config(tmp_path)
+    downloads = SkillDownloads()
+    monkeypatch.setattr(mcp_server, "_downloads", downloads)
+    try:
+        first = mcp_server.read_skill_from_store(manager.store, added["id"])
+        run_hook(
+            _captured_tool_input(
+                tool_input={"skill_id": added["id"]}, tool_response=first
+            ),
+            config_path=config_path,
+        )
+        run_hook(
+            _hook_input("", event="SessionStart", source=source),
+            config_path=config_path,
+        )
+        assert Path(first["skill_root"]).is_dir()
+        second = mcp_server.read_skill_from_store(manager.store, added["id"])
+        assert second["skill_root"] != first["skill_root"]
+        run_hook(
+            _captured_tool_input(
+                tool_input={"skill_id": added["id"]}, tool_response=second
+            ),
+            config_path=config_path,
+        )
+        state = (
+            claude_session_state_module.ClaudeSessionStateStore(tmp_path / "state")
+            .load("session-123")
+            .state
+        )
+        assert added["id"] in state.skill_reads
+    finally:
+        downloads.cleanup()

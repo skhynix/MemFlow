@@ -152,3 +152,138 @@ def test_digest_ignores_source_location(tmp_path):
         bundles.append(load_skill(root).bundle)
     assert bundles[0] == bundles[1]
     assert base64.b64decode(bundles[0]["files"][0]["data"]) == b"same"
+
+
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        "base64",
+        "size",
+        "hash",
+        "digest",
+        "absolute",
+        "traversal",
+        "duplicate",
+        "collision",
+        "parent-file",
+        "content",
+    ],
+)
+def test_corrupt_bundles_fail_before_download(tmp_path, corruption):
+    from memflow.bundles import bundle_digest
+    from memflow.skill_files import SkillDownloads
+
+    (tmp_path / "SKILL.md").write_text("# Skill")
+    record = load_skill(tmp_path)
+    bundle = record.bundle
+    item = bundle["files"][0]
+    if corruption == "base64":
+        item["data"] = "!!!!"
+    elif corruption == "size":
+        item["size"] += 1
+    elif corruption == "hash":
+        item["sha256"] = "a" * 64
+    elif corruption == "digest":
+        bundle["digest"] = "b" * 64
+    elif corruption == "absolute":
+        item["path"] = "/tmp/escape"
+    elif corruption == "traversal":
+        item["path"] = "../escape"
+    elif corruption == "duplicate":
+        bundle["files"].append(dict(item))
+    elif corruption == "collision":
+        bundle["directories"] = ["SKILL.md"]
+    elif corruption == "parent-file":
+        bundle["directories"] = ["SKILL.md/child"]
+    elif corruption == "content":
+        record.content = "different"
+    if corruption != "digest":
+        bundle["digest"] = bundle_digest(bundle)
+    downloads = SkillDownloads()
+    with pytest.raises(ValueError):
+        downloads.restore(record)
+    assert not downloads._roots
+
+
+@pytest.mark.parametrize("directory", [False, True])
+def test_non_utf8_stored_paths_fail_before_download(tmp_path, directory):
+    from memflow.bundles import bundle_digest
+    from memflow.skill_files import SkillDownloads
+
+    (tmp_path / "SKILL.md").write_text("# Skill")
+    (tmp_path / "resource").write_bytes(b"data")
+    record = load_skill(tmp_path)
+    if directory:
+        record.bundle["directories"] = ["bad\udcffname"]
+    else:
+        record.bundle["files"][1]["path"] = "bad\udcffname"
+    record.bundle["digest"] = bundle_digest(record.bundle)
+    downloads = SkillDownloads()
+    with pytest.raises(ValueError, match="paths must be valid UTF-8"):
+        downloads.restore(record)
+    assert not downloads._roots
+
+
+def test_restore_preserves_bytes_structure_and_exec_without_special_permissions(
+    tmp_path,
+):
+    from memflow.skill_files import SkillDownloads
+
+    (tmp_path / "SKILL.md").write_bytes(b"# Skill\x00\r\n")
+    (tmp_path / "run").write_bytes(b"#!/bin/sh\n")
+    (tmp_path / "run").chmod(0o6755)
+    (tmp_path / "empty").mkdir()
+    record = load_skill(tmp_path)
+    downloads = SkillDownloads()
+    root = downloads.restore(record)
+    try:
+        assert (root / "SKILL.md").read_bytes() == record.content.encode()
+        assert (root / "empty").is_dir()
+        assert (root / "run").stat().st_mode & 0o7777 == 0o700
+        assert (root / "SKILL.md").stat().st_mode & 0o7777 == 0o600
+    finally:
+        downloads.cleanup()
+    assert not root.exists()
+
+
+def test_write_failure_cleans_partial_directory(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from memflow.skill_files import SkillDownloads
+
+    (tmp_path / "SKILL.md").write_text("# Skill")
+    record = load_skill(tmp_path)
+    downloads = SkillDownloads()
+    original = Path.open
+    roots = []
+
+    def fail(path, *args, **kwargs):
+        if args == ("xb",):
+            roots.append(path.parent)
+            raise OSError("disk full")
+        return original(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail)
+    with pytest.raises(OSError, match="disk full"):
+        downloads.restore(record)
+    assert roots and all(not root.exists() for root in roots)
+    assert not downloads._roots
+
+
+def test_cleanup_failure_is_logged_and_retried(tmp_path, monkeypatch, caplog):
+    import shutil
+
+    from memflow.skill_files import SkillDownloads
+
+    (tmp_path / "SKILL.md").write_text("# Skill")
+    downloads = SkillDownloads()
+    root = downloads.restore(load_skill(tmp_path))
+    with monkeypatch.context() as patch:
+        patch.setattr(
+            shutil, "rmtree", lambda path: (_ for _ in ()).throw(OSError("busy"))
+        )
+        downloads.cleanup()
+    assert root.exists()
+    assert "Could not clean up" in caplog.text
+    downloads.cleanup()
+    assert not root.exists()

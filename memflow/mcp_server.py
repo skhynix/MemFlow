@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import atexit
+from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any
 
 from mcp.server.fastmcp import FastMCP
@@ -18,6 +20,7 @@ from memflow.plugin_services import (
     create_plugin_manager,
     service_status,
 )
+from memflow.skill_files import SkillDownloads
 
 if TYPE_CHECKING:
     from memflow.manager import MemFlow
@@ -25,8 +28,21 @@ if TYPE_CHECKING:
 
 SERVER_NAME = "memflow"
 
+_downloads = SkillDownloads()
+atexit.register(_downloads.cleanup)
+
+
+@asynccontextmanager
+async def _lifespan(app: FastMCP):
+    try:
+        yield
+    finally:
+        _downloads.cleanup()
+
+
 server = FastMCP(
     SERVER_NAME,
+    lifespan=_lifespan,
     instructions=(
         "Read skills selected by the MemFlow Claude Code hook by exact ID. "
         "Management writes require an explicit current user request. Ordinary task "
@@ -55,7 +71,10 @@ def read_skill_from_store(store: BaseStore, skill_id: str) -> dict[str, str]:
     if not skill_id:
         raise ValueError("skill_id must not be empty")
 
-    record = store.get(skill_id)
+    try:
+        record = store.get(skill_id)
+    except Exception:
+        raise RuntimeError("MemFlow skill store is unavailable") from None
     if record is None or record.id != skill_id:
         raise ValueError(f"skill not found: {skill_id}")
     if record.kind != "skill":
@@ -73,7 +92,14 @@ def read_skill_from_store(store: BaseStore, skill_id: str) -> dict[str, str]:
     if trust_state == "blocked" or stored_mode == "blocked":
         raise PermissionError(f"skill is blocked: {skill_id}")
 
+    if record.bundle is None:
+        raise ValueError(
+            "Skill has no stored file bundle; re-register it from its source."
+        )
+    root = _downloads.restore(record)
     return {
+        "skill_root": str(root),
+        "bundle_digest": record.bundle["digest"],
         "id": record.id,
         "name": str(skill.get("name") or record.title),
         "trust_mode": "instruction" if stored_mode == "instruction" else "data",
@@ -84,15 +110,23 @@ def read_skill_from_store(store: BaseStore, skill_id: str) -> dict[str, str]:
 @server.tool(
     name="read_skill",
     annotations=ToolAnnotations(
-        readOnlyHint=True,
+        readOnlyHint=False,
         destructiveHint=False,
-        idempotentHint=True,
+        idempotentHint=False,
         openWorldHint=False,
     ),
     structured_output=True,
 )
 def read_skill(skill_id: str) -> dict[str, str]:
-    """Read the complete stored SKILL.md for an exact MemFlow skill ID."""
+    """Download the latest complete skill to a new local directory on every call.
+
+    Return SKILL.md as content and its local skill_root for relative references.
+    Read resources from that root. If a script depends on its working directory,
+    run it from skill_root using host tools; save lasting outputs in your project.
+    MemFlow does not execute scripts or approve execution. Downloads retain the
+    stored trust mode and live until MCP process shutdown, including across clear.
+    This tool supports the local stdio host, not remote client filesystem paths.
+    """
     try:
         manager = _get_manager()
     except Exception:

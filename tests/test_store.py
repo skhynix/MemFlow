@@ -1310,3 +1310,16 @@ def test_dense_list_and_exact_get_projections(bundle_store):
     store._client.retrieve.return_value = []
     store.get(record.id)
     assert store._client.retrieve.call_args.kwargs["with_payload"] is True
+
+
+def test_resource_bytes_never_enter_sparse_or_reranker_input(bundle_store):
+    from memflow.reranker import render_doc_text
+
+    store, record = bundle_store
+    store._named_schema = True
+    store._sparse_enabled = True
+    store._compute_sparse = MagicMock(return_value=None)
+    store.add(record)
+    assert "AUXILIARY_ONLY_MARKER" not in store._compute_sparse.call_args.args[0]
+    for scope in ("full", "meta", "body"):
+        assert "AUXILIARY_ONLY_MARKER" not in render_doc_text(record, scope)
