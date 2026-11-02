@@ -1,0 +1,307 @@
+# Copyright 2026 SK hynix Inc.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Plugin service policies, including zero read-path provisioning calls."""
+
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+import httpx
+import pytest
+from qdrant_client import QdrantClient, models
+
+from memflow.plugin_config import ConfigurationError, PluginSettings
+from memflow.plugin_services import (
+    ServiceError,
+    create_plugin_manager,
+    service_status,
+    strict_embedding,
+)
+
+
+@pytest.fixture
+def values():
+    return {
+        "qdrant_url": "http://qdrant:6333",
+        "embedding_base_url": "http://embedding/v1",
+        "embedding_model": "model '$(touch /tmp/never)'",
+        "embedding_dimensions": "3",
+    }
+
+
+@pytest.fixture
+def settings(values):
+    return PluginSettings.from_values(values)
+
+
+@pytest.mark.parametrize(
+    "transport,prefix", [("hook", "CLAUDE_PLUGIN_OPTION_"), ("mcp", "MEMFLOW_PLUGIN_")]
+)
+def test_configuration_transports_ignore_legacy_credentials(values, transport, prefix):
+    env = {prefix + k.upper(): v for k, v in values.items()}
+    env.update(QDRANT_API_KEY="secret", VECTOR_EMBEDDING_API_KEY="secret")
+    settings = PluginSettings.from_environment(transport, env)
+    assert settings.qdrant_api_key == settings.embedding_api_key == ""
+    assert settings.embedding_model == values["embedding_model"]
+    assert settings.qdrant_collection == "memflow_skills"
+
+
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("qdrant_url", "http://user:secret@host"),
+        ("qdrant_url", "http://host?secret=value"),
+        ("qdrant_url", "file:///secret"),
+        ("embedding_base_url", "https://host:secret"),
+        ("embedding_model", " "),
+        ("embedding_dimensions", "0"),
+        ("embedding_dimensions", "-1"),
+        ("embedding_dimensions", "2.5"),
+        ("embedding_dimensions", "NaN"),
+        ("embedding_dimensions", "Infinity"),
+        ("embedding_dimensions", "secret"),
+        ("qdrant_collection", "../secret"),
+        ("qdrant_api_key", "secret\nheader"),
+    ],
+)
+def test_invalid_config_is_sanitized(values, key, value):
+    values[key] = value
+    with pytest.raises(ConfigurationError) as caught:
+        PluginSettings.from_values(values)
+    assert "secret" not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "key",
+    ["qdrant_url", "embedding_base_url", "embedding_model", "embedding_dimensions"],
+)
+def test_required_config_cannot_fall_back_to_environment(values, key):
+    values.pop(key)
+    with pytest.raises(ConfigurationError):
+        PluginSettings.from_values(values)
+
+
+def test_optional_credentials_remain_literal_and_out_of_repr(values):
+    key = "secret'\"$(touch /tmp/never)"
+    settings = PluginSettings.from_values(
+        {**values, "embedding_api_key": key, "embedding_dimensions": "3.0"}
+    )
+    assert settings.embedding_api_key == key
+    assert settings.embedding_dimensions == 3
+    assert key not in repr(settings)
+
+
+@pytest.fixture
+def services():
+    qdrant = MagicMock(spec=QdrantClient)
+    qdrant.collection_exists.return_value = True
+    qdrant.get_collection.return_value = SimpleNamespace(
+        config=SimpleNamespace(
+            params=SimpleNamespace(
+                vectors=models.VectorParams(size=3, distance="Cosine"),
+                sparse_vectors=None,
+            )
+        )
+    )
+    qdrant.scroll.return_value = ([], None)
+    qdrant.retrieve.return_value = []
+    qdrant.query_points.return_value = SimpleNamespace(points=[])
+    requests = []
+    response_vector = [1.0, 2.0, 3.0]
+    real_client = httpx.Client
+
+    def respond(request):
+        requests.append(request)
+        return httpx.Response(200, json={"data": [{"embedding": response_vector}]})
+
+    with (
+        patch("memflow.plugin_services.QdrantClient", return_value=qdrant),
+        patch("qdrant_client.QdrantClient", return_value=qdrant),
+        patch(
+            "memflow.plugin_services.httpx.Client",
+            side_effect=lambda **kw: real_client(
+                transport=httpx.MockTransport(respond), **kw
+            ),
+        ),
+    ):
+        yield qdrant, requests, response_vector
+
+
+def assert_no_mutation(client):
+    client.create_collection.assert_not_called()
+    client.create_payload_index.assert_not_called()
+    client.upsert.assert_not_called()
+
+
+@pytest.mark.parametrize("exists", [False, True])
+def test_health_and_reads_do_not_provision(settings, services, exists):
+    client, requests, _ = services
+    client.collection_exists.return_value = exists
+    report = service_status(settings)
+    client.close.assert_called_once()
+    assert report["qdrant"]["state"] == ("ready" if exists else "missing")
+    assert report["embedding"]["state"] == "ready"
+    manager = create_plugin_manager(settings)
+    if exists:
+        assert manager.list_skills() == []
+        assert manager.store.get("missing") is None
+        assert manager.search_skills("task") == []
+    else:
+        assert manager is None
+    assert all("authorization" not in r.headers for r in requests)
+    assert_no_mutation(client)
+
+
+@pytest.mark.parametrize("named", [False, True])
+@pytest.mark.parametrize("operation", ["read", "sync"])
+def test_manager_reuses_checked_collection_schema(settings, services, named, operation):
+    client, _, _ = services
+    if named:
+        client.get_collection.return_value.config.params.vectors = {
+            "dense": models.VectorParams(size=3, distance="Cosine")
+        }
+    manager = create_plugin_manager(settings, operation=operation)
+    assert manager.search_skills("task") == []
+    client.collection_exists.assert_called_once_with(settings.qdrant_collection)
+    client.get_collection.assert_called_once_with(settings.qdrant_collection)
+    assert client.query_points.call_args.kwargs.get("using") == (
+        "dense" if named else None
+    )
+    assert_no_mutation(client)
+
+
+@pytest.mark.parametrize("sparse_name", ["sparse", "other_sparse"])
+def test_sparse_schema_can_be_read_but_never_written(settings, services, sparse_name):
+    client, _, _ = services
+    params = client.get_collection.return_value.config.params
+    params.vectors = {"dense": models.VectorParams(size=3, distance="Cosine")}
+    params.sparse_vectors = {sparse_name: models.SparseVectorParams()}
+    assert create_plugin_manager(settings).search_skills("task") == []
+    for operation in ("add", "sync"):
+        with pytest.raises(ServiceError, match="dense-only"):
+            create_plugin_manager(settings, operation=operation)
+    assert_no_mutation(client)
+
+
+@pytest.mark.parametrize("operation", ["read", "add", "sync"])
+def test_incompatible_collection_is_rejected_before_mutation(
+    settings, services, operation
+):
+    client, _, _ = services
+    client.get_collection.return_value.config.params.vectors.size = 5
+    with pytest.raises(ServiceError, match="incompatible"):
+        create_plugin_manager(settings, operation=operation)
+    assert_no_mutation(client)
+
+
+def test_only_add_provisions_after_validation(settings, services):
+    client, _, _ = services
+    client.collection_exists.return_value = False
+    with pytest.raises(ServiceError, match="existing"):
+        create_plugin_manager(settings, operation="sync")
+    assert_no_mutation(client)
+    create_plugin_manager(settings, operation="add")
+    client.create_collection.assert_called_once()
+    assert client.create_payload_index.call_count == 2
+
+
+@pytest.mark.parametrize("vector", [[], [1], [0, 0, 0], [True, 1, 2], ["secret", 2, 3]])
+def test_bad_embedding_never_creates_a_collection(settings, services, vector):
+    client, _, output = services
+    output[:] = vector
+    client.collection_exists.return_value = False
+    with pytest.raises(ServiceError, match="invalid vector"):
+        create_plugin_manager(settings, operation="add")
+    assert_no_mutation(client)
+
+
+def test_dimension_reduction_and_literal_auth(settings, services):
+    _, requests, output = services
+    output[:] = [3, 4, 0, 8]
+    key = "secret'\"$()"
+    vector = strict_embedding(replace(settings, embedding_api_key=key), "diagnostic")
+    assert vector == [0.6, 0.8, 0]
+    assert requests[0].headers["Authorization"] == f"Bearer {key}"
+
+
+@pytest.mark.parametrize("vector", [[3, 4, 0], [3, 4, 0, 8]])
+def test_status_reports_original_and_effective_embedding_dimensions(
+    settings, services, vector
+):
+    client, requests, output = services
+    output[:] = vector
+    report = service_status(settings)
+    assert report["embedding"] == {
+        "state": "ready",
+        "dimensions": 3,
+        "source_dimensions": len(vector),
+        "dimension_reduction_applied": len(vector) > 3,
+    }
+    assert len(requests) == 1
+    assert_no_mutation(client)
+
+
+@pytest.mark.parametrize(
+    "code,expected",
+    [
+        (401, "authentication_failed"),
+        (403, "authentication_failed"),
+        (500, "unavailable"),
+    ],
+)
+def test_embedding_http_failure_is_sanitized(settings, code, expected):
+    response = httpx.Response(
+        code, text="secret", request=httpx.Request("POST", "http://secret")
+    )
+    with (
+        patch("memflow.plugin_services.httpx.Client") as client,
+        patch(
+            "memflow.plugin_services.collection_health", return_value={"state": "ready"}
+        ),
+    ):
+        client.return_value.__enter__.return_value.post.return_value = response
+        report = service_status(settings)
+    assert report["embedding"]["state"] == expected
+    assert "secret" not in str(report)
+
+
+def test_add_fails_visibly_if_embedding_fails_after_health(
+    settings, services, tmp_path
+):
+    client, _, output = services
+    manager = create_plugin_manager(settings, operation="sync")
+    source = tmp_path / "SKILL.md"
+    source.write_text("---\nname: test\ndescription: test\n---\nBody")
+    output[:] = [1]
+    with pytest.raises(ServiceError):
+        manager.add_skill(source)
+    assert_no_mutation(client)
+
+
+def test_plugin_manager_never_loads_dotenv_or_inherited_tuning(
+    settings, services, monkeypatch
+):
+    for key in (
+        "QDRANT_API_KEY",
+        "VECTOR_EMBEDDING_API_KEY",
+        "VECTOR_EMBEDDING_DIMENSIONS",
+        "VECTOR_EMBEDDING_MAX_TOKENS",
+        "MEMFLOW_HYBRID_RRF_K",
+        "MEMFLOW_RERANKER_FETCH_TOP_K",
+        "MEMFLOW_RERANKER_CE_TOP_K",
+        "MEMFLOW_RERANKER_LLM_TOP_K",
+    ):
+        monkeypatch.setenv(key, "secret")
+    monkeypatch.setenv("MEMFLOW_HYBRID_SEARCH_ENABLED", "on")
+    monkeypatch.setenv("MEMFLOW_RERANKER_PIPELINE", "ce_llm")
+    with patch("memflow.manager._load_env_file", side_effect=AssertionError("dotenv")):
+        manager = create_plugin_manager(settings)
+    assert manager.store._api_key is None
+    assert manager.store._emb_api_key == ""
+    assert manager.store._emb_dim == 3
+    assert not manager._hybrid_search_enabled
+    with patch.object(manager, "_get_rerank_pipeline", side_effect=AssertionError):
+        assert manager.search_skills("task", top_k=3) == []
+    assert services[0].query_points.call_args.kwargs["limit"] == 3
+    assert_no_mutation(services[0])

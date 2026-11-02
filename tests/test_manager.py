@@ -111,7 +111,8 @@ class TestMemFlowSearchReranker:
         assert results[0].skill.title == "Deploy guide"
         assert manager._rerank_pipeline_obj is None  # never built
 
-    def test_search_reranks_when_pipeline_enabled(self, clean_env):
+    @pytest.mark.parametrize("hybrid_search", [None, False])
+    def test_search_reranks_when_pipeline_enabled(self, clean_env, hybrid_search):
         """MEMFLOW_RERANKER_PIPELINE=ce routes candidates through the rerank pipeline."""
         os.environ["MEMFLOW_RERANKER_PIPELINE"] = "ce"
         os.environ["MEMFLOW_RERANKER_FETCH_TOP_K"] = "10"
@@ -119,7 +120,7 @@ class TestMemFlowSearchReranker:
         store.search_results = [
             SearchResult(SkillRecord(title="Deploy guide", content="1. Deploy"), 0.8)
         ]
-        manager = MemFlow(store=store)
+        manager = MemFlow(store=store, hybrid_search=hybrid_search)
 
         mock_pipeline = MagicMock()
         mock_pipeline.rerank.return_value = [

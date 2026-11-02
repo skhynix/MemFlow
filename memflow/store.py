@@ -219,6 +219,7 @@ class VectorStore(BaseStore):
         emb_dim: int,
         query_instruction: str = "",
         emb_max_tokens: int | None = None,
+        strict_embedding: bool | None = None,
     ) -> None:
         self._emb_model = emb_model
         self._emb_api_base = emb_api_base
@@ -226,6 +227,11 @@ class VectorStore(BaseStore):
         self._emb_dim = emb_dim
         self._query_instruction = query_instruction
         self._emb_max_tokens = emb_max_tokens
+        self._strict_embedding = strict_embedding
+
+    def _embedding_is_strict(self) -> bool:
+        explicit = getattr(self, "_strict_embedding", None)
+        return env_flag("MEMFLOW_EMBEDDING_STRICT") if explicit is None else explicit
 
     # ------------------------------------------------------------------
     # Embedding helpers
@@ -297,7 +303,7 @@ class VectorStore(BaseStore):
             try:
                 return self._embed_chunk(chunks[0], config)
             except Exception as exc:
-                if env_flag("MEMFLOW_EMBEDDING_STRICT"):
+                if self._embedding_is_strict():
                     raise
                 logger.warning(
                     "Embedding API failed (%s: %s); falling back to "
@@ -315,7 +321,7 @@ class VectorStore(BaseStore):
                 emb = self._embed_chunk(chunk, config)
                 chunk_embeddings.append(emb)
             except Exception as exc:
-                if env_flag("MEMFLOW_EMBEDDING_STRICT"):
+                if self._embedding_is_strict():
                     raise
                 logger.warning(
                     "Chunk embedding failed (%s: %s); using zero vector for chunk.",
@@ -580,7 +586,7 @@ class VectorStore(BaseStore):
             try:
                 return await self._embed_chunk_async(chunks[0], config)
             except Exception as exc:
-                if env_flag("MEMFLOW_EMBEDDING_STRICT"):
+                if self._embedding_is_strict():
                     raise
                 logger.warning(
                     "Async embedding API failed (%s: %s); falling back to "
@@ -598,7 +604,7 @@ class VectorStore(BaseStore):
                 emb = await self._embed_chunk_async(chunk, config)
                 chunk_embeddings.append(emb)
             except Exception as exc:
-                if env_flag("MEMFLOW_EMBEDDING_STRICT"):
+                if self._embedding_is_strict():
                     raise
                 logger.warning(
                     "Async chunk embedding failed (%s: %s); using zero vector for chunk.",
@@ -858,6 +864,10 @@ class QdrantStore(VectorStore):
         emb_dim: int | None = None,
         query_instruction: str | None = None,
         emb_max_tokens: int | None = None,
+        *,
+        provision: bool = True,
+        create_with_sparse: bool | None = None,
+        strict_embedding: bool | None = None,
     ) -> None:
         # Load Qdrant-specific config from QDRANT_* env when not provided
         if base_url is None:
@@ -910,7 +920,12 @@ class QdrantStore(VectorStore):
         # schema for a brand-new collection (sparse included so hybrid can be
         # enabled later without re-seeding). Switching hybrid on/off against an
         # existing collection just follows whatever schema it already has.
-        self._create_with_sparse = env_flag("MEMFLOW_HYBRID_SEARCH_ENABLED")
+        self._create_with_sparse = (
+            env_flag("MEMFLOW_HYBRID_SEARCH_ENABLED")
+            if create_with_sparse is None
+            else create_with_sparse
+        )
+        self._provision = provision
 
         # Initialize VectorStore with embedding config
         super().__init__(
@@ -920,6 +935,7 @@ class QdrantStore(VectorStore):
             emb_dim=emb_dim,
             query_instruction=query_instruction,
             emb_max_tokens=emb_max_tokens,
+            strict_embedding=strict_embedding,
         )
 
         # Qdrant-specific attributes
@@ -951,8 +967,17 @@ class QdrantStore(VectorStore):
     # Collection initialization
     # ------------------------------------------------------------------
 
+    def _get_collection_info(self) -> Any:
+        if self._client.collection_exists(self._collection_name):
+            return self._client.get_collection(self._collection_name)
+        return None
+
     def _init_collection(self) -> None:
-        """Initialize Qdrant client and collection."""
+        """Read the schema; provision collections and indexes only when enabled.
+
+        ``provision=False`` prevents initialization side effects, not later
+        explicit writes through ``add``. A missing collection stays missing.
+        """
         try:
             from qdrant_client import QdrantClient
         except ImportError as exc:
@@ -974,7 +999,10 @@ class QdrantStore(VectorStore):
             distance_enum = distance_map.get(self._distance, models.Distance.COSINE)
 
             # Create collection if it doesn't exist
-            if not self._client.collection_exists(self._collection_name):
+            info = self._get_collection_info()
+            if info is None:
+                if not self._provision:
+                    return
                 if self._create_with_sparse:
                     # New collection, hybrid enabled — create with named
                     # vectors (dense + sparse BM25) from the start so hybrid
@@ -1030,7 +1058,6 @@ class QdrantStore(VectorStore):
                 # additionally requires the sparse vector; when missing it is
                 # disabled here (supports_hybrid stays False) and callers
                 # route to dense instead of probing an exception.
-                info = self._client.get_collection(self._collection_name)
                 # For a single unnamed vector Qdrant returns VectorParams
                 # (a model, not a dict); named collections return a dict of
                 # name -> VectorParams. Only the dict form is a named schema.
@@ -1052,6 +1079,8 @@ class QdrantStore(VectorStore):
                     self._sparse_enabled = False
 
             # Create payload field indexes for efficient filtering
+            if not self._provision:
+                return
             try:
                 self._client.create_payload_index(
                     collection_name=self._collection_name,

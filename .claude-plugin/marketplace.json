@@ -1,0 +1,17 @@
+{
+  "name": "memflow-plugins",
+  "owner": {
+    "name": "SK hynix"
+  },
+  "plugins": [
+    {
+      "name": "memflow",
+      "source": "./",
+      "version": "0.1.0",
+      "description": "Retrieve stored skills and manage them explicitly from Claude Code."
+    }
+  ],
+  "metadata": {
+    "description": "MemFlow skill retrieval for Claude Code."
+  }
+}

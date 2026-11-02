@@ -1,0 +1,67 @@
+{
+  "name": "memflow",
+  "version": "0.1.0",
+  "description": "Retrieve stored skills and manage them explicitly from Claude Code.",
+  "author": {
+    "name": "SK hynix"
+  },
+  "homepage": "https://github.com/skhynix/MemFlow",
+  "repository": "https://github.com/skhynix/MemFlow",
+  "license": "Apache-2.0",
+  "mcpServers": "./mcp.json",
+  "userConfig": {
+    "install_system_certs": {
+      "type": "boolean",
+      "title": "Use system certificates during installation",
+      "description": "Use the operating system's trusted certificates for runtime downloads, including corporate CAs already installed there. Does not change Qdrant or embedding connections.",
+      "default": false
+    },
+    "qdrant_url": {
+      "type": "string",
+      "title": "Qdrant URL",
+      "description": "Existing Qdrant HTTP(S) endpoint.",
+      "required": true
+    },
+    "qdrant_collection": {
+      "type": "string",
+      "title": "Collection",
+      "description": "Dense skill collection shared across projects.",
+      "default": "memflow_skills"
+    },
+    "qdrant_api_key": {
+      "type": "string",
+      "title": "Qdrant API key",
+      "description": "Leave empty for unauthenticated Qdrant.",
+      "required": false,
+      "sensitive": true,
+      "default": ""
+    },
+    "embedding_base_url": {
+      "type": "string",
+      "title": "Embedding API base URL",
+      "description": "OpenAI-compatible base URL; MemFlow appends /embeddings.",
+      "required": true
+    },
+    "embedding_model": {
+      "type": "string",
+      "title": "Embedding model",
+      "description": "Model served by the endpoint. A model change requires a fresh collection and re-import.",
+      "required": true
+    },
+    "embedding_dimensions": {
+      "type": "number",
+      "title": "Embedding dimensions",
+      "description": "Positive integer output dimension.",
+      "required": true,
+      "min": 1
+    },
+    "embedding_api_key": {
+      "type": "string",
+      "title": "Embedding API key",
+      "description": "Leave empty to omit the Authorization header.",
+      "required": false,
+      "sensitive": true,
+      "default": ""
+    }
+  }
+}

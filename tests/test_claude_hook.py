@@ -915,7 +915,7 @@ def test_default_catalog_discloses_only_mcp_skill_reference(tmp_path):
     assert context.count("<usage>") == 1
     assert context.count('For trust_mode="instruction"') == 1
     assert context.count('For trust_mode="data"') == 1
-    assert context.count("mcp__memflow__read_skill") == 1
+    assert context.count("mcp__plugin_memflow_memflow__read_skill") == 1
     assert '<skill trust_mode="instruction">' in context
     assert f"<id>{record.id}</id>" in context
     assert "<name>commit-craft</name>" in context
@@ -2796,7 +2796,7 @@ def test_unrecognized_read_response_warns_only_when_tracking_enabled(
     "overrides",
     [
         {"tool_name": "mcp__other__read_skill"},
-        {"tool_name": "mcp__memflow__read_skill_extra"},
+        {"tool_name": "mcp__plugin_memflow_memflow__read_skill_extra"},
         {"tool_name": "read_skill"},
         {"tool_name": None},
         {"tool_input": None},
@@ -3669,7 +3669,7 @@ def test_config_defaults_unknown_fields_and_top_k_clamping(tmp_path):
     assert missing["schema_version"] == "memflow.claude_hook.v1"
     assert missing["retrieval"]["top_k"] == 3
     assert missing["retrieval"]["candidate_k"] == 20
-    assert missing["claude"]["native_catalog_mode"] == "hidden_or_minimized"
+    assert missing["claude"]["native_catalog_mode"] == "visible"
     assert missing["claude"]["reread_after_compaction"] is True
     assert missing["rendering"]["format"] == "retrieved_skills_catalog_v1"
     assert missing["_memflow_rendering"] == {
@@ -3830,7 +3830,7 @@ def test_invalid_catalog_mode_falls_back_and_audits_warning(tmp_path):
     assert loaded_config["claude"]["native_catalog_mode"] == "not-a-mode"
     assert loaded_config["_memflow_catalog_mode"] == {
         "raw": "not-a-mode",
-        "effective": "hidden_or_minimized",
+        "effective": "visible",
         "warnings": ["invalid_native_catalog_mode"],
     }
 
@@ -3844,9 +3844,9 @@ def test_invalid_catalog_mode_falls_back_and_audits_warning(tmp_path):
     context = json.loads(output)["hookSpecificOutput"]["additionalContext"]
     assert "catalog_mode=" not in context
     audit = _audit_rows(tmp_path / "hook-audit.jsonl")[0]
-    assert audit["native_catalog_mode"] == "hidden_or_minimized"
+    assert audit["native_catalog_mode"] == "visible"
     assert audit["native_catalog_mode_raw"] == "not-a-mode"
-    assert audit["native_catalog_mode_effective"] == "hidden_or_minimized"
+    assert audit["native_catalog_mode_effective"] == "visible"
     assert "invalid_native_catalog_mode" in audit["warnings"]
 
 
@@ -3863,7 +3863,7 @@ def test_non_object_claude_config_falls_back_without_fail_open(tmp_path):
     assert output
     audit = _audit_rows(tmp_path / "hook-audit.jsonl")[0]
     assert audit["status"] == "injected"
-    assert audit["native_catalog_mode"] == "hidden_or_minimized"
+    assert audit["native_catalog_mode"] == "visible"
     assert "invalid_claude_config" in audit["warnings"]
 
 

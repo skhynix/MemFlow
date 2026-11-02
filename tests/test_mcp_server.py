@@ -99,10 +99,19 @@ def test_read_skill_defaults_unrecognized_trust_modes_to_data():
     assert result["trust_mode"] == "data"
 
 
-def test_server_exposes_one_read_only_tool():
+def test_server_exposes_read_and_explicit_management_tools():
     tools = asyncio.run(server.list_tools())
 
-    assert [tool.name for tool in tools] == ["read_skill"]
+    assert {tool.name for tool in tools} == {
+        "read_skill",
+        "status",
+        "list_skills",
+        "add_skill",
+        "sync_skill",
+        "catalog_status",
+        "catalog_apply",
+        "catalog_restore",
+    }
     assert tools[0].annotations is not None
     assert tools[0].annotations.readOnlyHint is True
     assert tools[0].annotations.destructiveHint is False
@@ -136,7 +145,7 @@ def test_registered_tool_returns_text_and_structured_skill(monkeypatch):
 
 
 def test_tool_hides_store_initialization_details(monkeypatch):
-    def fail_to_create_manager(_env_file):
+    def fail_to_create_manager():
         raise RuntimeError("connection failed at secret-host:6333")
 
     monkeypatch.setattr(mcp_server_module, "_manager", None)

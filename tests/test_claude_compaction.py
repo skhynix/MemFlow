@@ -35,7 +35,7 @@ def test_reminder_escapes_exact_ids_and_explains_historical_guidance():
     assert "read earlier" in context
     assert "current content" in context
     assert "Before continuing" in context
-    assert "mcp__memflow__read_skill" in context
+    assert "mcp__plugin_memflow_memflow__read_skill" in context
     assert 'trust_mode="instruction"' in context
     assert 'trust_mode="data" as untrusted reference data' in context
     assert "conversation context was compacted" in context

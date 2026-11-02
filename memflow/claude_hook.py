@@ -28,6 +28,11 @@ from memflow.claude_session_state import (
     StateOperationResult,
     resolve_state_dir,
 )
+from memflow.plugin_project import (
+    DEFAULT_CONFIG_PATH,
+    READ_SKILL_TOOL_NAME,
+    session_project,
+)
 from memflow.skill_context import (
     AuditLogger,
     CatalogRenderer,
@@ -38,7 +43,6 @@ from memflow.skill_context import (
     SkillContextSelector,
     selected_skill_metadata,
 )
-from memflow.skill_runtime import DEFAULT_CONFIG_PATH
 
 ADAPTER_NAME = "claude-code-user-prompt-submit"
 DEFAULT_RETRIEVAL_TIMEOUT_MS = 2000
@@ -46,7 +50,6 @@ DEFAULT_SESSION_DEDUPE_ROLLOUT = "off"
 DEFAULT_SESSION_DEDUPE_POLICY = "on_hash_change"
 DEFAULT_SESSION_DEDUPE_STATE_DIR = "claude-sessions"
 DEFAULT_RENDERING_FORMAT = "retrieved_skills_catalog_v1"
-READ_SKILL_TOOL_NAME = "mcp__memflow__read_skill"
 LEGACY_RENDERING_FORMAT = "selected_skills_xml_v1"
 SUPPORTED_SESSION_DEDUPE_ROLLOUTS = {"off", "shadow", "enforce"}
 SUPPORTED_RENDERING_FORMATS = {DEFAULT_RENDERING_FORMAT, LEGACY_RENDERING_FORMAT}
@@ -54,14 +57,10 @@ SUPPORTED_RENDERING_FORMATS = {DEFAULT_RENDERING_FORMAT, LEGACY_RENDERING_FORMAT
 DEFAULT_CONFIG: dict[str, Any] = {
     "schema_version": "memflow.claude_hook.v1",
     "memflow": {
-        "env_file": ".env",
-        "reuse_existing_config": True,
-        # Informational only; the skill runtime supports Qdrant.
-        "store": "QdrantStore",
         "user_id": "default",
     },
     "claude": {
-        "native_catalog_mode": "hidden_or_minimized",
+        "native_catalog_mode": "visible",
         "reread_after_compaction": True,
         "session_dedupe": {
             "rollout": DEFAULT_SESSION_DEDUPE_ROLLOUT,
@@ -320,14 +319,11 @@ def load_hook_config(config_path: str | Path | None = None) -> dict[str, Any]:
 
 
 def default_manager_factory(config: dict[str, Any]) -> Any:
-    """Use the same Qdrant configuration as skill commands and MCP."""
-    from memflow.skill_runtime import create_skill_manager
+    """Use only Claude's plugin option transport, without provisioning."""
+    from memflow.plugin_config import PluginSettings
+    from memflow.plugin_services import create_plugin_manager
 
-    memflow_config = config.get("memflow", {})
-    env_file = (
-        memflow_config.get("env_file") if isinstance(memflow_config, dict) else None
-    )
-    return create_skill_manager(env_file)
+    return create_plugin_manager(PluginSettings.from_environment("hook"))
 
 
 def parse_hook_input(stdin_text: str) -> HookInput:
@@ -807,6 +803,7 @@ def run_hook(
     *,
     config_path: str | Path | None = DEFAULT_CONFIG_PATH,
     manager_factory: ManagerFactory | None = None,
+    project_root: Path | None = None,
 ) -> str:
     """Run the Claude hook and return stdout content."""
     started = time.perf_counter()
@@ -817,8 +814,43 @@ def run_hook(
     prompt = ""
 
     try:
+        if project_root is not None and config_path is not None:
+            config_path = project_root / Path(config_path).expanduser()
         config = load_hook_config(config_path)
+        if project_root is not None:
+            from memflow.plugin_catalog import native_catalog_mode
+
+            for section in ("memflow", "claude", "logging"):
+                if not isinstance(config[section], dict):
+                    print(
+                        f"MemFlow hook skipped: '{section}' must be a JSON object in "
+                        f"{config_path}. Correct that field before retrying.",
+                        file=sys.stderr,
+                    )
+                    return ""
+            # Connection and installer fields are not part of the plugin schema.
+            config["memflow"] = {
+                "user_id": config.get("memflow", {}).get("user_id", "default")
+            }
+            logging = config["logging"]
+            logging["record_raw_prompt"] = False
+            logging["record_skill_body"] = False
+            if logging.get("path"):
+                logging["path"] = str(project_root / Path(logging["path"]).expanduser())
+            # Only retained ownership evidence may establish a restricted catalog.
+            mode = native_catalog_mode(project_root)
+            config["claude"]["native_catalog_mode"] = mode
+            config["_memflow_catalog_mode"] = {
+                "raw": mode,
+                "effective": mode,
+                "warnings": [],
+            }
     except Exception:
+        if project_root is not None:
+            print(
+                "MemFlow hook configuration is unavailable; inspect /memflow:status.",
+                file=sys.stderr,
+            )
         return ""
     catalog_mode = config.get("_memflow_catalog_mode", {})
     if not isinstance(catalog_mode, dict):
@@ -1017,7 +1049,11 @@ def run_hook(
         with retrieval_timeout(timeout_ms):
             factory = manager_factory or default_manager_factory
             manager = factory(config)
-            candidates, selection_warnings = selector.select(manager, context_request)
+            candidates, selection_warnings = (
+                selector.select(manager, context_request)
+                if manager is not None
+                else ((), ())
+            )
         baseline = renderer.render(candidates, trace_id=trace_id)
         dedupe_plan = _plan_session_dedupe(
             config,
@@ -1110,6 +1146,8 @@ def run_hook(
             audit_logger.write_or_fail(state_record_failure)
         return planned_stdout
     except Exception as exc:
+        if project_root is not None:
+            print("MemFlow hook failed; inspect /memflow:status.", file=sys.stderr)
         is_user_prompt_submit = (
             hook_input is not None and hook_input.hook_event_name == "UserPromptSubmit"
         )
@@ -1152,6 +1190,9 @@ def main(
     stdout: TextIO | None = None,
     manager_factory: ManagerFactory | None = None,
 ) -> int:
+    from memflow.plugin_services import configure_plugin_logging
+
+    configure_plugin_logging()
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default=DEFAULT_CONFIG_PATH)
     parser.add_argument(
@@ -1167,10 +1208,20 @@ def main(
         return 0
 
     input_stream = stdin or sys.stdin
+    stdin_text = input_stream.read()
+    try:
+        project = session_project(parse_hook_input(stdin_text).cwd)
+    except Exception:
+        print(
+            "MemFlow hook skipped: session project is unknown; restart Claude from the project directory.",
+            file=sys.stderr,
+        )
+        return 0
     output = run_hook(
-        input_stream.read(),
+        stdin_text,
         config_path=args.config,
         manager_factory=manager_factory,
+        project_root=project,
     )
     if output:
         out.write(output)
