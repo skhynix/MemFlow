@@ -27,7 +27,11 @@ def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
 
 
 def install_skill_ret_bench(
-    force: bool = False, commit_hash: str | None = None
+    force: bool = False,
+    commit_hash: str | None = None,
+    *,
+    project_root: Path | None = None,
+    missing_only: bool = False,
 ) -> None:
     """Install SkillRet benchmark data from HuggingFace.
 
@@ -36,14 +40,14 @@ def install_skill_ret_bench(
     (``data/queries/test.jsonl``) are vendored as JSONL and need no
     conversion.
     """
-    project_root = Path(__file__).resolve().parent.parent
+    project_root = project_root or Path(__file__).resolve().parent.parent
     bench_path = project_root / SKILL_RET_BENCH_PATH
 
     if bench_path.exists():
         if force:
             print(f"Removing existing directory: {bench_path}")
             shutil.rmtree(bench_path)
-        else:
+        elif not missing_only:
             print("Directory exists, updating...")
             run_cmd(["git", "pull"], cwd=bench_path)
 
@@ -54,6 +58,18 @@ def install_skill_ret_bench(
     if commit_hash:
         print(f"Checking out commit {commit_hash}...")
         run_cmd(["git", "checkout", commit_hash], cwd=bench_path)
+
+    if missing_only:
+        missing = [
+            name
+            for name in (SKILL_RET_CORPUS_JSONL, SKILL_RET_QUERIES_JSONL)
+            if not (bench_path / name).exists()
+        ]
+        if missing:
+            run_cmd(["git", "checkout", "HEAD", "--", *missing], cwd=bench_path)
+            run_cmd(
+                ["git", "lfs", "pull", "--include", ",".join(missing)], cwd=bench_path
+            )
 
     corpus_jsonl = bench_path / SKILL_RET_CORPUS_JSONL
     queries_jsonl = bench_path / SKILL_RET_QUERIES_JSONL
