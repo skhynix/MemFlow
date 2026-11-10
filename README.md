@@ -344,8 +344,19 @@ search does. Close the client when finished; a closed client cannot search.
 ## Benchmarks
 
 The [benchmark harnesses](benchmark/README.md) evaluate skill retrieval with
-SkillRet and SkillReason-Bench. Install optional plotting dependencies with
-`uv sync --extra benchmark`.
+SkillRet and SkillReason-Bench. From a development checkout with Qdrant and an
+embedding endpoint configured, run both datasets with:
+
+```bash
+uv run memflow-bench
+uv run memflow-bench --suite skillret --sample 100 --mode hybrid
+```
+
+The command downloads missing data and prepares reusable dense+sparse
+collections. By default it evaluates every query; `--sample` limits only the
+query set. See the [benchmark guide](benchmark/README.md) for collection reuse,
+configuration precedence, and the destructive `--rebuild` option.
+Install optional plotting dependencies with `uv sync --extra benchmark`.
 
 The SkillRet benchmark is installed directly from HuggingFace (requires
 git-lfs):

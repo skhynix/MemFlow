@@ -2,6 +2,81 @@
 
 This directory contains benchmark harnesses for evaluating MemFlow.
 
+## Run from a development checkout
+
+With Qdrant and an OpenAI-compatible embedding endpoint configured in the root
+`.env` or your shell, run:
+
+```bash
+uv run memflow-bench
+uv run memflow-bench --suite skillret
+uv run memflow-bench --suite skillreason --mode hybrid
+uv run memflow-bench --sample 100 --seed 42
+```
+
+The default runs SkillRet followed by SkillReason with every query. `--sample N`
+selects N queries independently from each selected dataset using a fixed seed
+(42 by default). The full document corpus is always retained. N must be positive
+and cannot exceed the selected query bank's size.
+
+The command downloads missing datasets, prepares a dedicated Qdrant collection
+for each dataset, evaluates retrieval, and writes the existing JSON results to
+the repository's `results/` directory. SkillReason also writes official-format
+predictions JSONL. Existing data is reused without updating its upstream revision.
+The first run needs network access for dataset and BM25 resources; SkillRet data
+installation also requires Git LFS. Prepared datasets and collections are reused
+on subsequent runs.
+
+Each collection stores both dense and BM25 sparse vectors. `--mode dense` and
+`--mode hybrid` select the search path while sharing the same collection.
+Queries use the public single-query search API, including the configured
+reranker. Options override exported environment variables, which override the
+root `.env`; omitted settings retain the SDK defaults. SkillReason's default
+query instruction applies only to its queries.
+
+Collection names identify the dataset and the inputs used to prepare its vectors.
+Changing the corpus, document representation, embedding model, or storage
+configuration prepares another collection. Changing search mode, query sampling,
+or reranker settings reuses the existing vectors. Interrupted preparation resumes
+with missing documents, and incomplete corpora cannot proceed to evaluation.
+Old collections are not deleted automatically.
+
+To discard the selected prepared collection and embed its corpus again:
+
+```bash
+uv run memflow-bench --suite skillret --rebuild
+
+# Explicitly allow deletion in scripts or other non-interactive runs
+uv run memflow-bench --suite skillret --rebuild --yes
+```
+
+Before deleting an existing collection, `--rebuild` prints the target server,
+collection name and current document count, then asks for confirmation with
+`[y/N]`. Only `y` or `yes` allows deletion; refusal, EOF and interruption leave
+that collection intact and stop the command. Non-TTY input requires `--yes`.
+`--yes` requires `--rebuild` and skips only confirmation, retaining warnings and
+validation. New collections and ordinary reuse need no confirmation.
+
+Confirmation applies separately to each existing collection. Results from suites
+completed before a later cancellation are retained. Collections can be shared by
+users with the same corpus and configuration on the same Qdrant server. The local
+lock coordinates only processes sharing the same temporary directory and OS user;
+confirmation does not detect or prevent other users' concurrent access.
+
+Rebuilding retains downloaded data and affects only the selected benchmark
+collections. Use it when a server's model has changed behind the same model name
+and endpoint, since configuration-based identification cannot detect that change.
+
+Qdrant and the embedding endpoint must already be running. The command reports
+connection failures without starting services. Embedding failures abort the run
+instead of substituting fallback vectors. Existing reranker fallback behavior
+is preserved. A failed suite stops the command with a nonzero exit status;
+results from previously completed suites remain available.
+
+This command is supported in a MemFlow development checkout. `uv run` installs
+the default development dependencies, including sparse vector support. The
+individual benchmark scripts below remain available with their existing options.
+
 ## Available Benchmarks
 
 ### `skill_ret_bench` - SkillRet Benchmark
@@ -81,8 +156,11 @@ benchmark/
 │   ├── run_seeding.py
 │   ├── run_retrieval.py
 │   └── run_skill_reason.py
-└── results/                     # Benchmark outputs (gitignored)
+├── preparation.py              # Data and reusable dense+sparse collections
+└── runner.py                   # Unified development command
 ```
+
+Benchmark outputs are stored in the repository-root `results/` directory.
 
 ## Adding New Benchmarks
 

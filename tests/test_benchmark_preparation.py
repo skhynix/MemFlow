@@ -238,7 +238,7 @@ def test_rebuild_validates_dependencies_before_delete(dataset, backend, failure)
         pass
     setattr(backend, failure, True)
     with pytest.raises((RuntimeError, ImportError)):
-        with prep.prepared_benchmark(dataset, rebuild=True):
+        with prep.prepared_benchmark(dataset, rebuild=True, assume_yes=True):
             pytest.fail("must not evaluate")
     assert backend.deleted == []
     assert backend.stores[-1].closed
@@ -253,7 +253,11 @@ def test_rebuild_deletes_only_current_fingerprint(
     with prep.prepared_benchmark(dataset) as result:
         name = result.collection_name
     backend.seeded.clear()
-    with prep.prepared_benchmark(dataset, rebuild=True):
+    monkeypatch.setattr(prep.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(
+        "builtins.input", lambda _: pytest.fail("--yes must not prompt")
+    )
+    with prep.prepared_benchmark(dataset, rebuild=True, assume_yes=True):
         pass
     assert backend.deleted == [name]
     assert old_name in backend.collections
@@ -262,6 +266,131 @@ def test_rebuild_deletes_only_current_fingerprint(
         f"[WARNING] Rebuilding dedicated benchmark collection: {name}"
         in capsys.readouterr().out
     )
+
+
+@pytest.mark.parametrize("answer", ["", "n", "unexpected", "y", " YES "])
+def test_rebuild_requires_affirmative_confirmation(
+    dataset, backend, monkeypatch, answer
+):
+    with prep.prepared_benchmark(dataset) as result:
+        name = result.collection_name
+    original = backend.collections[name]
+    backend.seeded.clear()
+    monkeypatch.setattr(prep.sys.stdin, "isatty", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda _: answer)
+
+    if answer.strip().lower() in {"y", "yes"}:
+        with prep.prepared_benchmark(dataset, rebuild=True):
+            pass
+        assert backend.deleted == [name]
+        assert backend.seeded == ["a", "b"]
+    else:
+        with pytest.raises(prep.PreparationError, match="cancelled"):
+            with prep.prepared_benchmark(dataset, rebuild=True):
+                pytest.fail("refusal must prevent evaluation")
+        assert backend.deleted == []
+        assert backend.seeded == []
+        assert backend.collections[name] is original
+    assert backend.stores[-1].closed
+
+
+def test_non_tty_rebuild_refuses_deletion_and_identifies_target(
+    dataset, backend, monkeypatch, capsys
+):
+    monkeypatch.setenv(
+        "QDRANT_BASE_URL",
+        "https://user:password@qdrant:6333/proxy/path-secret?token=secret",
+    )
+    with prep.prepared_benchmark(dataset) as result:
+        name = result.collection_name
+    original = backend.collections[name]
+    backend.seeded.clear()
+    monkeypatch.setattr(prep.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr(
+        "builtins.input", lambda _: pytest.fail("non-TTY must not prompt")
+    )
+    with pytest.raises(prep.PreparationError, match="--rebuild --yes"):
+        with prep.prepared_benchmark(dataset, rebuild=True):
+            pytest.fail("non-TTY must not delete without --yes")
+    assert backend.deleted == []
+    assert backend.seeded == []
+    assert backend.collections[name] is original
+    assert backend.stores[-1].closed
+    output = capsys.readouterr().out
+    assert name in output
+    assert "Qdrant: https://qdrant:6333" in output
+    assert "Existing corpus records: 2" in output
+    assert all(
+        secret not in output for secret in ("user", "password", "token", "secret")
+    )
+
+
+@pytest.mark.parametrize("interruption", [EOFError, KeyboardInterrupt])
+def test_interrupted_confirmation_preserves_collection_and_releases_lock(
+    dataset, backend, monkeypatch, interruption
+):
+    with prep.prepared_benchmark(dataset) as result:
+        name = result.collection_name
+    original = backend.collections[name]
+    backend.seeded.clear()
+    monkeypatch.setattr(prep.sys.stdin, "isatty", lambda: True)
+
+    def interrupt(_):
+        raise interruption
+
+    monkeypatch.setattr("builtins.input", interrupt)
+    expected = prep.PreparationError if interruption is EOFError else KeyboardInterrupt
+    with pytest.raises(expected):
+        with prep.prepared_benchmark(dataset, rebuild=True):
+            pytest.fail("interruption must prevent deletion")
+    assert backend.stores[-1].closed
+    with prep.prepared_benchmark(dataset):
+        pass
+    assert backend.collections[name] is original
+    assert backend.deleted == []
+    assert backend.seeded == []
+
+
+def test_rebuild_without_existing_collection_does_not_prompt(
+    dataset, backend, monkeypatch
+):
+    monkeypatch.setattr(prep.sys.stdin, "isatty", lambda: False)
+    monkeypatch.setattr("builtins.input", lambda _: pytest.fail("nothing to delete"))
+    with prep.prepared_benchmark(dataset, rebuild=True):
+        pass
+    assert backend.deleted == []
+    assert backend.seeded == ["a", "b"]
+
+
+@pytest.mark.parametrize(
+    ("response", "exit_code"),
+    [("non-tty", 1), ("n", 1), (EOFError, 1), (KeyboardInterrupt, 130)],
+)
+def test_cli_cancelled_rebuild_exits_without_deletion(
+    dataset, backend, monkeypatch, response, exit_code
+):
+    from benchmark import runner
+
+    with prep.prepared_benchmark(dataset) as result:
+        name = result.collection_name
+    original = backend.collections[name]
+    backend.seeded.clear()
+    monkeypatch.setattr(runner, "_checkout_root", lambda: dataset.corpus_path.parent)
+    monkeypatch.setattr(prep, "ensure_dataset", lambda *_: dataset)
+    monkeypatch.setattr(prep.sys.stdin, "isatty", lambda: response != "non-tty")
+
+    def answer(_):
+        assert response != "non-tty", "non-TTY input must never be read"
+        if isinstance(response, type):
+            raise response
+        return response
+
+    monkeypatch.setattr("builtins.input", answer)
+    assert runner.main(["--suite", "skillret", "--rebuild"]) == exit_code
+    assert backend.collections[name] is original
+    assert backend.deleted == []
+    assert backend.seeded == []
+    assert backend.stores[-1].closed
 
 
 @pytest.mark.parametrize(
@@ -348,7 +477,7 @@ def test_rebuild_missing_gold_preserves_existing_collection(dataset, backend):
         ],
     )
     with pytest.raises(prep.PreparationError, match="absent from the full corpus"):
-        with prep.prepared_benchmark(dataset, rebuild=True):
+        with prep.prepared_benchmark(dataset, rebuild=True, assume_yes=True):
             pytest.fail("missing gold must prevent rebuild")
     assert len(backend.stores) == stores_before
     assert backend.collections[name] is collection

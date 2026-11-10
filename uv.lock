@@ -1558,6 +1558,7 @@ openai = [
 
 [package.dev-dependencies]
 dev = [
+    { name = "fastembed" },
     { name = "pre-commit" },
     { name = "pytest" },
     { name = "ruff" },
@@ -1580,6 +1581,7 @@ provides-extras = ["benchmark", "ollama", "openai", "memmachine", "hybrid"]
 
 [package.metadata.requires-dev]
 dev = [
+    { name = "fastembed", specifier = ">=0.3.0" },
     { name = "pre-commit", specifier = ">=4.6.0" },
     { name = "pytest", specifier = ">=8.0.0" },
     { name = "ruff", specifier = ">=0.15.12" },

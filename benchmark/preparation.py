@@ -11,6 +11,7 @@ import hashlib
 import json
 import math
 import os
+import sys
 import tempfile
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -343,9 +344,42 @@ async def _seed_missing(
         await store.add_async(batch, batch_size=10, max_workers=10)
 
 
+def _confirm_rebuild(
+    name: str, endpoint: str, record_count: int, *, assume_yes: bool
+) -> None:
+    destination = urlsplit(endpoint)
+    # Proxy paths can contain credentials; show only the server origin.
+    server = urlunsplit((destination.scheme, destination.netloc, "", "", ""))
+    print(
+        f"[WARNING] Rebuilding dedicated benchmark collection: {name} (deleting this collection only)\n"
+        f"Qdrant: {server}\n"
+        f"Existing corpus records: {record_count}",
+        flush=True,
+    )
+    if assume_yes:
+        return
+    if not sys.stdin.isatty():
+        raise PreparationError(
+            "Rebuilding an existing collection requires interactive confirmation. "
+            "Use --rebuild --yes to explicitly allow deletion in a script."
+        )
+    try:
+        answer = input("Delete this collection and re-embed its corpus? [y/N] ")
+    except EOFError:
+        raise PreparationError(
+            "Rebuild cancelled; the collection was not deleted."
+        ) from None
+    if answer.strip().lower() not in {"y", "yes"}:
+        raise PreparationError("Rebuild cancelled; the collection was not deleted.")
+
+
 @contextmanager
 def prepared_benchmark(
-    dataset: Dataset, *, mode: str | None = None, rebuild: bool = False
+    dataset: Dataset,
+    *,
+    mode: str | None = None,
+    rebuild: bool = False,
+    assume_yes: bool = False,
 ) -> Iterator[PreparedBenchmark]:
     """Hold a local collection lock through evaluation and always close the client."""
     if mode not in {None, "dense", "hybrid"}:
@@ -388,10 +422,7 @@ def prepared_benchmark(
             else:
                 existing = set()
             if rebuild and exists:
-                print(
-                    f"[WARNING] Rebuilding dedicated benchmark collection: {name} (deleting this collection only)",
-                    flush=True,
-                )
+                _confirm_rebuild(name, endpoint, len(existing), assume_yes=assume_yes)
                 store._client.delete_collection(name)
                 exists = False
                 existing = set()
