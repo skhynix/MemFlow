@@ -29,6 +29,7 @@ from benchmark.skill_reason_bench import adapter as reason
 from benchmark.skill_reason_bench import download_data
 from benchmark.skill_ret_bench import adapter as ret
 from memflow import MemFlow, SkillRecord
+from memflow.embedding_limits import DEFAULT_EMBEDDING_MAX_TOKENS
 from memflow.models import skill_search_text
 from memflow.store import (
     DENSE_VECTOR_NAME,
@@ -175,6 +176,9 @@ def _document_config() -> dict[str, Any]:
         raise PreparationError(
             "Use QDRANT_DISTANCE=Cosine/Dot/Euclid and QDRANT_INDEX_TYPE=hnsw/flat."
         )
+    max_tokens = DEFAULT_EMBEDDING_MAX_TOKENS
+    if os.getenv("VECTOR_EMBEDDING_MAX_TOKENS"):
+        max_tokens = _positive_env("VECTOR_EMBEDDING_MAX_TOKENS", max_tokens)
     return {
         "schema_version": 1,
         "embedding_model": os.getenv(
@@ -182,8 +186,8 @@ def _document_config() -> dict[str, Any]:
         ),
         "embedding_endpoint": _endpoint_identity(endpoint),
         "dimensions": _positive_env("VECTOR_EMBEDDING_DIMENSIONS", 2560),
-        "max_tokens": _positive_env("VECTOR_EMBEDDING_MAX_TOKENS", 8192),
-        "embedding_strategy": "sdk-async-batch-v1",
+        "max_tokens": max_tokens,
+        "embedding_strategy": "sdk-prefix-v1",
         "dense_name": DENSE_VECTOR_NAME,
         "distance": distance,
         "sparse_name": SPARSE_VECTOR_NAME,

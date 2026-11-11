@@ -14,9 +14,10 @@ import httpx
 from qdrant_client import QdrantClient
 
 from memflow.bundles import BundleLimits
+from memflow.embedding_limits import EmbeddingInputTooLong, is_input_too_long
 from memflow.manager import MemFlow
 from memflow.plugin_config import PluginSettings
-from memflow.store import DEFAULT_EMBEDDING_MAX_TOKENS, QdrantStore, VectorStore
+from memflow.store import QdrantStore, VectorStore
 
 SERVICE_TIMEOUT = 5.0
 
@@ -90,6 +91,10 @@ def _embedding_result(settings: PluginSettings, text: str) -> tuple[list[float],
             raise ValueError
         return vector, source_dimensions
     except (httpx.HTTPError, OSError) as exc:
+        if is_input_too_long(exc):
+            raise EmbeddingInputTooLong(
+                "Embedding input exceeds the token limit."
+            ) from None
         raise _service_error("Embedding", exc) from None
     except (KeyError, IndexError, TypeError, ValueError, OverflowError):
         raise ServiceError(
@@ -156,6 +161,11 @@ def service_status(settings: PluginSettings) -> dict[str, Any]:
             "source_dimensions": source_dimensions,
             "dimension_reduction_applied": source_dimensions > len(vector),
         }
+    except EmbeddingInputTooLong:
+        report["embedding"] = {
+            "state": "input_too_long",
+            "message": "Embedding endpoint rejected the diagnostic input length.",
+        }
     except ServiceError as exc:
         report["embedding"] = {"state": exc.code, "message": str(exc)}
     return report
@@ -186,7 +196,7 @@ class _PluginStore(QdrantStore):
             emb_api_key=settings.embedding_api_key,
             emb_dim=settings.embedding_dimensions,
             query_instruction="",
-            emb_max_tokens=DEFAULT_EMBEDDING_MAX_TOKENS,
+            emb_max_tokens=settings.embedding_max_tokens,
             provision=provision,
             create_with_sparse=False,
             strict_embedding=True,

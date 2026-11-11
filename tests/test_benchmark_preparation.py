@@ -141,6 +141,28 @@ def backend(monkeypatch, config):
     return state
 
 
+@pytest.mark.parametrize(
+    "value, expected", [(None, 32768), ("", 32768), ("1024", 1024)]
+)
+def test_document_config_uses_shared_embedding_budget(
+    config, monkeypatch, value, expected
+):
+    if value is not None:
+        monkeypatch.setenv("VECTOR_EMBEDDING_MAX_TOKENS", value)
+    assert prep._document_config()["max_tokens"] == expected
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "invalid"])
+def test_invalid_embedding_budget_aborts_before_store(
+    dataset, backend, monkeypatch, value
+):
+    monkeypatch.setenv("VECTOR_EMBEDDING_MAX_TOKENS", value)
+    with pytest.raises(prep.PreparationError, match="VECTOR_EMBEDDING_MAX_TOKENS"):
+        with prep.prepared_benchmark(dataset):
+            pytest.fail("must not evaluate")
+    assert backend.stores == []
+
+
 def test_fingerprint_uses_text_metadata_and_document_settings(
     dataset, config, monkeypatch
 ):
@@ -155,6 +177,7 @@ def test_fingerprint_uses_text_metadata_and_document_settings(
         ("dimensions", 4),
         ("embedding_model", "other"),
         ("max_tokens", 10),
+        ("embedding_strategy", "sdk-async-batch-v1"),
         ("sparse_model", "other"),
         ("hnsw_m", 32),
     ):

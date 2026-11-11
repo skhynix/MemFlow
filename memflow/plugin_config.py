@@ -18,6 +18,7 @@ from memflow.bundles import (
     DEFAULT_REQUEST_BYTES,
     positive_integer,
 )
+from memflow.embedding_limits import DEFAULT_EMBEDDING_MAX_TOKENS
 
 
 class ConfigurationError(ValueError):
@@ -64,6 +65,7 @@ class PluginSettings:
     qdrant_api_key: str = field(default="", repr=False)
     embedding_api_key: str = field(default="", repr=False)
 
+    embedding_max_tokens: int = DEFAULT_EMBEDDING_MAX_TOKENS
     skill_max_bytes: int = DEFAULT_MAX_BYTES
     skill_max_files: int = DEFAULT_MAX_FILES
     qdrant_max_request_bytes: int = DEFAULT_REQUEST_BYTES
@@ -94,7 +96,12 @@ class PluginSettings:
                 raise ConfigurationError(f"{name} must be a single-line string.")
             keys[name] = value
         limits = {}
-        for name in ("skill_max_bytes", "skill_max_files", "qdrant_max_request_bytes"):
+        for name in (
+            "embedding_max_tokens",
+            "skill_max_bytes",
+            "skill_max_files",
+            "qdrant_max_request_bytes",
+        ):
             try:
                 limits[name] = positive_integer(
                     values.get(name, cls.__dataclass_fields__[name].default), name

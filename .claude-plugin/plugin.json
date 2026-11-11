@@ -55,6 +55,14 @@
       "required": true,
       "min": 1
     },
+    "embedding_max_tokens": {
+      "type": "number",
+      "title": "Maximum embedding input tokens",
+      "description": "Positive integer input budget. Long inputs use a prefix; a lower endpoint limit triggers a shorter-prefix retry.",
+      "required": false,
+      "default": 32768,
+      "min": 1
+    },
     "embedding_api_key": {
       "type": "string",
       "title": "Embedding API key",

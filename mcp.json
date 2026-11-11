@@ -19,6 +19,7 @@
         "MEMFLOW_PLUGIN_EMBEDDING_BASE_URL": "${user_config.embedding_base_url}",
         "MEMFLOW_PLUGIN_EMBEDDING_MODEL": "${user_config.embedding_model}",
         "MEMFLOW_PLUGIN_EMBEDDING_DIMENSIONS": "${user_config.embedding_dimensions}",
+        "MEMFLOW_PLUGIN_EMBEDDING_MAX_TOKENS": "${user_config.embedding_max_tokens}",
         "MEMFLOW_PLUGIN_EMBEDDING_API_KEY": "${user_config.embedding_api_key}",
         "MEMFLOW_PLUGIN_SKILL_MAX_BYTES": "${user_config.skill_max_bytes}",
         "MEMFLOW_PLUGIN_SKILL_MAX_FILES": "${user_config.skill_max_files}",

@@ -9,7 +9,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import threading
 import uuid
 from abc import ABC, abstractmethod
@@ -17,6 +16,13 @@ from dataclasses import replace
 from typing import Any
 
 import httpx
+
+from memflow.embedding_limits import (
+    DEFAULT_EMBEDDING_MAX_TOKENS,
+    EmbeddingInputTooLong,
+    input_prefixes,
+    is_input_too_long,
+)
 
 # Default constants for batch operations
 DEFAULT_MAX_WORKERS = 48
@@ -27,12 +33,6 @@ SCROLL_PAGE_LIMIT = 256
 BULK_DELETE_CHUNK = 256
 # Id-only scroll pages can be larger — the payload is just one short string.
 ID_SCROLL_PAGE_LIMIT = 1024
-
-# Default token limit for the embedding model.
-# Qwen3-Embedding-4B (.env.example default) supports 8192 tokens. Use char-based
-# estimation only — see _count_tokens. Chunk boundaries are approximate; quality
-# impact is bounded since chunks are mean-pooled before indexing.
-DEFAULT_EMBEDDING_MAX_TOKENS = 8192
 
 # Timeout (seconds) for a single embedding API request. Lowered from 300s so a
 # wedged/unresponsive embedding server doesn't stall the whole gather for 5
@@ -235,8 +235,8 @@ class VectorStore(BaseStore):
     """Abstract base for vector DB backends with embedding logic.
 
     Owns embedding configuration (model, API base/key, dimensions, query
-    instruction, max tokens) and all embedding computation methods (chunking,
-    batch, async, hash fallback, mean pool, truncate dim).
+    instruction, max tokens) and all embedding computation methods (prefix truncation,
+    batch, async, hash fallback, truncate dim).
 
     Subclasses (QdrantStore) pass embedding config
     via ``super().__init__()``. CRUD operations remain abstract — subclasses
@@ -259,7 +259,11 @@ class VectorStore(BaseStore):
         self._emb_api_key = emb_api_key
         self._emb_dim = emb_dim
         self._query_instruction = query_instruction
-        self._emb_max_tokens = emb_max_tokens
+        self._emb_max_tokens = (
+            positive_integer(emb_max_tokens, "emb_max_tokens")
+            if emb_max_tokens is not None
+            else None
+        )
         self._strict_embedding = strict_embedding
 
     def _embedding_is_strict(self) -> bool:
@@ -279,139 +283,39 @@ class VectorStore(BaseStore):
         }
 
     def _get_max_tokens(self) -> int:
-        """Get max tokens for the current embedding model.
+        """Return the explicit input budget or the shared 32768-token default."""
+        value = getattr(self, "_emb_max_tokens", None)
+        return DEFAULT_EMBEDDING_MAX_TOKENS if value is None else value
 
-        Priority:
-        1. ``self._emb_max_tokens`` (set from ``VECTOR_EMBEDDING_MAX_TOKENS``)
-        2. ``DEFAULT_EMBEDDING_MAX_TOKENS`` (8192, matches Qwen3-Embedding-4B)
-        """
-        emb_max_tokens = getattr(self, "_emb_max_tokens", None)
-        if emb_max_tokens is not None:
-            return emb_max_tokens
-        return DEFAULT_EMBEDDING_MAX_TOKENS
-
-    def _count_tokens(self, text: str) -> int:
-        """Estimate token count in text.
-
-        Uses a character-based heuristic (~4 chars per token). This is an
-        approximation — chunk boundaries affect embedding quality since each
-        chunk is embedded independently then mean-pooled. For the default
-        Qwen3-Embedding-4B model the estimate is conservative; set
-        ``VECTOR_EMBEDDING_MAX_TOKENS`` explicitly to tune chunking frequency.
-        """
-        return len(text) // 4
+    def _embedding_text(self, text: str, is_query: bool) -> str:
+        if is_query and self._query_instruction:
+            return f"Instruct: {self._query_instruction}\nQuery: {text}"
+        return text
 
     def _compute_emb(
         self, text: str, max_tokens: int | None = None, is_query: bool = False
     ) -> list[float]:
-        """Compute embedding vector using OpenAI-compatible API.
-
-        For long texts exceeding max_tokens, splits into chunks,
-        embeds each chunk, and returns the mean embedding.
-        """
-        if is_query and self._query_instruction:
-            text = f"Instruct: {self._query_instruction}\nQuery: {text}"
-
-        if max_tokens is None:
-            max_tokens = self._get_max_tokens()
-
+        """Embed a prefix, shrinking only on a recognized input-length failure."""
+        text = self._embedding_text(text, is_query)
+        budget = self._get_max_tokens() if max_tokens is None else max_tokens
         config = self._get_emb_config()
-
-        # Count tokens to check if chunking is needed
-        text_tokens = self._count_tokens(text)
-
-        # Split text into chunks if too long
-        if text_tokens <= max_tokens:
-            chunks = [text]
-        else:
-            logger.info(
-                "Text has %d tokens (max %d), splitting into chunks",
-                text_tokens,
-                max_tokens,
-            )
-            chunks = self._split_text_by_tokens(text, max_tokens)
-
-        if len(chunks) == 1:
-            # Single chunk - direct embedding
+        for prefix in input_prefixes(text, budget):
             try:
-                return self._embed_chunk(chunks[0], config)
+                return self._embed_chunk(prefix, config)
             except Exception as exc:
+                if is_input_too_long(exc):
+                    continue
                 if self._embedding_is_strict():
                     raise
                 logger.warning(
-                    "Embedding API failed (%s: %s); falling back to "
-                    "hash-based pseudo-embedding — search results will not "
-                    "be semantically meaningful until the endpoint is reachable.",
+                    "Embedding API failed (%s: %s); falling back to hash-based pseudo-embedding.",
                     type(exc).__name__,
                     exc,
                 )
-                return self._hash_emb(chunks[0], config["dim"])
-
-        # Multiple chunks - embed each and average
-        chunk_embeddings = []
-        for chunk in chunks:
-            try:
-                emb = self._embed_chunk(chunk, config)
-                chunk_embeddings.append(emb)
-            except Exception as exc:
-                if self._embedding_is_strict():
-                    raise
-                logger.warning(
-                    "Chunk embedding failed (%s: %s); using zero vector for chunk.",
-                    type(exc).__name__,
-                    exc,
-                )
-                chunk_embeddings.append([0.0] * config["dim"])
-
-        # Mean pooling
-        return self._mean_pool(chunk_embeddings)
-
-    def _split_text_by_tokens(self, text: str, max_tokens: int) -> list[str]:
-        """Split long text into chunks by estimated token count.
-
-        Uses character-based token estimation (~4 chars/token) and splits at
-        sentence boundaries when possible. Chunk boundaries are approximate;
-        each chunk is embedded independently then mean-pooled, so boundary
-        placement has bounded impact on final embedding quality.
-        """
-        # Split by sentence endings first
-        sentences = re.split(r"(?<=[.!?।।\n])\s+", text)
-
-        chunks = []
-        current_chunk = []
-        current_tokens = 0
-
-        for sentence in sentences:
-            # Estimate tokens for this sentence
-            sentence_tokens = self._count_tokens(sentence)
-
-            if current_tokens + sentence_tokens > max_tokens and current_chunk:
-                # Start new chunk
-                chunks.append(" ".join(current_chunk))
-                current_chunk = [sentence]
-                current_tokens = sentence_tokens
-            else:
-                current_chunk.append(sentence)
-                current_tokens += sentence_tokens
-
-        if current_chunk:
-            chunks.append(" ".join(current_chunk))
-
-        # If any chunk still exceeds max_tokens, split by character estimate
-        # (fallback for very long sentences without punctuation)
-        final_chunks = []
-        chars_per_token = len(text) / max(1, self._count_tokens(text)) if text else 4
-        max_chars = int(max_tokens * chars_per_token)
-
-        for chunk in chunks:
-            if len(chunk) > max_chars:
-                # Hard split by characters
-                for i in range(0, len(chunk), max_chars):
-                    final_chunks.append(chunk[i : i + max_chars])
-            else:
-                final_chunks.append(chunk)
-
-        return final_chunks
+                return self._hash_emb(prefix, config["dim"])
+        raise EmbeddingInputTooLong(
+            "Embedding input exceeds the token limit after retries."
+        )
 
     def _embed_chunk(self, chunk: str, config: dict) -> list[float]:
         """Embed a single chunk of text."""
@@ -554,20 +458,6 @@ class VectorStore(BaseStore):
         return results
 
     @staticmethod
-    def _mean_pool(embeddings: list[list[float]]) -> list[float]:
-        """Compute mean of multiple embedding vectors."""
-        if not embeddings:
-            return []
-        dim = len(embeddings[0])
-        result = [0.0] * dim
-        for emb in embeddings:
-            for i, val in enumerate(emb):
-                result[i] += val
-        for i in range(dim):
-            result[i] /= len(embeddings)
-        return result
-
-    @staticmethod
     def _truncate_dim(emb: list[float], target_dim: int | None) -> list[float]:
         """Truncate embedding to target_dim and L2-normalize (Matryoshka-style).
 
@@ -588,65 +478,27 @@ class VectorStore(BaseStore):
     async def _compute_emb_async(
         self, text: str, max_tokens: int | None = None, is_query: bool = False
     ) -> list[float]:
-        """Compute embedding vector asynchronously using httpx.AsyncClient.
-
-        For long texts exceeding max_tokens, splits into chunks,
-        embeds each chunk, and returns the mean embedding.
-        """
-        if is_query and self._query_instruction:
-            text = f"Instruct: {self._query_instruction}\nQuery: {text}"
-
-        if max_tokens is None:
-            max_tokens = self._get_max_tokens()
-
+        """Apply the same prefix and length-retry policy as synchronous calls."""
+        text = self._embedding_text(text, is_query)
+        budget = self._get_max_tokens() if max_tokens is None else max_tokens
         config = self._get_emb_config()
-
-        # Count tokens to check if chunking is needed
-        text_tokens = self._count_tokens(text)
-
-        # Split text into chunks if too long
-        if text_tokens <= max_tokens:
-            chunks = [text]
-        else:
-            logger.info(
-                "Text has %d tokens (max %d), splitting into chunks",
-                text_tokens,
-                max_tokens,
-            )
-            chunks = self._split_text_by_tokens(text, max_tokens)
-
-        if len(chunks) == 1:
+        for prefix in input_prefixes(text, budget):
             try:
-                return await self._embed_chunk_async(chunks[0], config)
+                return await self._embed_chunk_async(prefix, config)
             except Exception as exc:
+                if is_input_too_long(exc):
+                    continue
                 if self._embedding_is_strict():
                     raise
                 logger.warning(
-                    "Async embedding API failed (%s: %s); falling back to "
-                    "hash-based pseudo-embedding — search results will not "
-                    "be semantically meaningful until the endpoint is reachable.",
+                    "Async embedding API failed (%s: %s); falling back to hash-based pseudo-embedding.",
                     type(exc).__name__,
                     exc,
                 )
-                return self._hash_emb(chunks[0], config["dim"])
-
-        # Multiple chunks - embed each sequentially and average
-        chunk_embeddings = []
-        for chunk in chunks:
-            try:
-                emb = await self._embed_chunk_async(chunk, config)
-                chunk_embeddings.append(emb)
-            except Exception as exc:
-                if self._embedding_is_strict():
-                    raise
-                logger.warning(
-                    "Async chunk embedding failed (%s: %s); using zero vector for chunk.",
-                    type(exc).__name__,
-                    exc,
-                )
-                chunk_embeddings.append([0.0] * config["dim"])
-
-        return self._mean_pool(chunk_embeddings)
+                return self._hash_emb(prefix, config["dim"])
+        raise EmbeddingInputTooLong(
+            "Embedding input exceeds the token limit after retries."
+        )
 
     async def _embed_chunk_async(self, chunk: str, config: dict) -> list[float]:
         """Embed a single chunk of text asynchronously.
@@ -693,6 +545,22 @@ class VectorStore(BaseStore):
 
         raise last_exc if last_exc else RuntimeError("embedding request failed")
 
+    def _batch_vectors(self, data: dict, count: int, config: dict) -> list[list[float]]:
+        """Validate a complete batch before publishing any vectors."""
+        items = data["data"]
+        if len(items) != count:
+            raise ValueError("Embedding response count does not match input count")
+        if any("index" in item for item in items):
+            indices = [item.get("index") for item in items]
+            if any(type(index) is not int for index in indices) or sorted(
+                indices
+            ) != list(range(count)):
+                raise ValueError("Embedding response indices do not match inputs")
+            items = sorted(items, key=lambda item: item["index"])
+        return [
+            self._truncate_dim(item["embedding"], config.get("dim")) for item in items
+        ]
+
     async def _compute_embs_batch_async(
         self,
         texts: list[str],
@@ -703,10 +571,10 @@ class VectorStore(BaseStore):
         """Compute embeddings for multiple texts in parallel batches.
 
         Uses batch API for efficiency, with semaphore to limit concurrent requests.
-        Reduced default max_workers from 50 to 10 to avoid overwhelming the embedding API.
+        All submitted batches and individual fallback requests finish before
+        an embedding failure is propagated to the caller.
         """
-        if is_query and self._query_instruction:
-            texts = [f"Instruct: {self._query_instruction}\nQuery: {t}" for t in texts]
+        positive_integer(batch_size, "batch_size")
 
         import asyncio
         from asyncio import Semaphore
@@ -717,7 +585,7 @@ class VectorStore(BaseStore):
         if config["api_key"]:
             headers["Authorization"] = f"Bearer {config['api_key']}"
 
-        semaphore = Semaphore(max_workers)
+        semaphore = Semaphore(positive_integer(max_workers, "max_workers"))
 
         async def compute_batch(batch: list[str]) -> list[list[float]]:
             """Compute embeddings for a batch of texts using batch API."""
@@ -725,7 +593,15 @@ class VectorStore(BaseStore):
                 async with semaphore:
                     payload = {
                         "model": config["model"],
-                        "input": batch,
+                        "input": [
+                            next(
+                                input_prefixes(
+                                    self._embedding_text(t, is_query),
+                                    self._get_max_tokens(),
+                                )
+                            )
+                            for t in batch
+                        ],
                         "encoding_format": "float",
                     }
                     async with httpx.AsyncClient() as client:
@@ -737,10 +613,7 @@ class VectorStore(BaseStore):
                         )
                     response.raise_for_status()
                     data = response.json()
-                    return [
-                        self._truncate_dim(item["embedding"], config.get("dim"))
-                        for item in data["data"]
-                    ]
+                    return self._batch_vectors(data, len(batch), config)
             except Exception as exc:
                 logger.warning(
                     "Async batch embedding API failed (%s: %s); falling back to individual embedding.",
@@ -751,9 +624,15 @@ class VectorStore(BaseStore):
                 # Fallback: compute individually in parallel, bounded by semaphore
                 async def _embed_one(text: str) -> list[float]:
                     async with semaphore:
-                        return await self._compute_emb_async(text)
+                        return await self._compute_emb_async(text, is_query=is_query)
 
-                return await asyncio.gather(*(_embed_one(text) for text in batch))
+                results = await asyncio.gather(
+                    *(_embed_one(text) for text in batch), return_exceptions=True
+                )
+                for result in results:
+                    if isinstance(result, BaseException):
+                        raise result
+                return results
 
         # Process in batches for memory efficiency
         all_embs = []
@@ -762,8 +641,10 @@ class VectorStore(BaseStore):
             batch = texts[i : i + batch_size]
             batch_tasks.append(compute_batch(batch))
 
-        results = await asyncio.gather(*batch_tasks)
+        results = await asyncio.gather(*batch_tasks, return_exceptions=True)
         for batch_embs in results:
+            if isinstance(batch_embs, BaseException):
+                raise batch_embs
             all_embs.extend(batch_embs)
         return all_embs
 
@@ -777,10 +658,9 @@ class VectorStore(BaseStore):
 
         Groups texts into batches and sends each batch in a single API request
         to reduce HTTP overhead. Falls back to per-text _compute_emb (which
-        handles chunking for long texts) when the batch API fails.
+        handles prefix truncation for long texts) when the batch API fails.
         """
-        if is_query and self._query_instruction:
-            texts = [f"Instruct: {self._query_instruction}\nQuery: {t}" for t in texts]
+        positive_integer(batch_size, "batch_size")
 
         config = self._get_emb_config()
         url = config["api_base"].rstrip("/") + "/embeddings"
@@ -794,7 +674,15 @@ class VectorStore(BaseStore):
             try:
                 payload = {
                     "model": config["model"],
-                    "input": batch,
+                    "input": [
+                        next(
+                            input_prefixes(
+                                self._embedding_text(t, is_query),
+                                self._get_max_tokens(),
+                            )
+                        )
+                        for t in batch
+                    ],
                     "encoding_format": "float",
                 }
                 response = httpx.post(
@@ -805,10 +693,8 @@ class VectorStore(BaseStore):
                 )
                 response.raise_for_status()
                 data = response.json()
-                all_embeddings.extend(
-                    self._truncate_dim(item["embedding"], config.get("dim"))
-                    for item in data["data"]
-                )
+                vectors = self._batch_vectors(data, len(batch), config)
+                all_embeddings.extend(vectors)
             except Exception as exc:
                 logger.warning(
                     "Batch embedding API failed (%s: %s); falling back to "
@@ -817,7 +703,7 @@ class VectorStore(BaseStore):
                     exc,
                 )
                 for text in batch:
-                    all_embeddings.append(self._compute_emb(text))
+                    all_embeddings.append(self._compute_emb(text, is_query=is_query))
         return all_embeddings
 
     @staticmethod
@@ -871,7 +757,7 @@ class QdrantStore(VectorStore):
         VECTOR_EMBEDDING_API_BASE    — API base URL (required)
         VECTOR_EMBEDDING_API_KEY     — API key for embedding endpoint
         VECTOR_EMBEDDING_DIMENSIONS  — Embedding dimensions
-        VECTOR_EMBEDDING_MAX_TOKENS  — Max tokens per chunk (optional, default 8192)
+        VECTOR_EMBEDDING_MAX_TOKENS  — Input token budget (optional, default 32768)
         VECTOR_EMBEDDING_QUERY_INSTRUCTION — Query instruction prefix (optional)
 
     Note:
@@ -943,13 +829,9 @@ class QdrantStore(VectorStore):
         if emb_max_tokens is None:
             env_max = os.getenv("VECTOR_EMBEDDING_MAX_TOKENS")
             if env_max:
-                try:
-                    emb_max_tokens = int(env_max)
-                except ValueError:
-                    logger.warning(
-                        "Invalid VECTOR_EMBEDDING_MAX_TOKENS=%r, using default",
-                        env_max,
-                    )
+                emb_max_tokens = positive_integer(
+                    env_max, "VECTOR_EMBEDDING_MAX_TOKENS"
+                )
 
         # Hybrid search config. The collection's actual schema (named
         # dense+sparse vs single unnamed dense) is DETECTED from Qdrant in
@@ -1351,7 +1233,7 @@ class QdrantStore(VectorStore):
                 sparse_vecs = await asyncio.to_thread(self._compute_sparse_batch, texts)
             else:
                 sparse_vecs = None
-            semaphore = Semaphore(max_workers)
+            semaphore = Semaphore(positive_integer(max_workers, "max_workers"))
 
             async def insert_single(
                 record: SkillRecord, emb: list[float], sv: Any
@@ -1714,7 +1596,7 @@ class QdrantStore(VectorStore):
             query_embs = await self._compute_embs_batch_async(
                 query, batch_size=batch_size, max_workers=max_workers, is_query=True
             )
-            semaphore = Semaphore(max_workers)
+            semaphore = Semaphore(positive_integer(max_workers, "max_workers"))
 
             async def search_single(query_emb: list[float]) -> list[SearchResult]:
                 async with semaphore:
@@ -1748,7 +1630,7 @@ class QdrantStore(VectorStore):
         from asyncio import Semaphore
 
         if isinstance(id, list):
-            semaphore = Semaphore(max_workers)
+            semaphore = Semaphore(positive_integer(max_workers, "max_workers"))
 
             async def delete_single(i: str) -> int:
                 async with semaphore:

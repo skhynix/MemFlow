@@ -9,6 +9,7 @@ from pathlib import Path
 
 import yaml
 
+from memflow.embedding_limits import DEFAULT_EMBEDDING_MAX_TOKENS
 from memflow.plugin_project import READ_SKILL_TOOL_NAME
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -36,6 +37,11 @@ def test_plugin_names_versions_and_default_components():
     assert installer["type"] == "boolean"
     assert installer["default"] is False
     assert not installer.get("sensitive", False)
+    embedding_limit = plugin["userConfig"]["embedding_max_tokens"]
+    assert embedding_limit["type"] == "number"
+    assert embedding_limit["required"] is False
+    assert embedding_limit["default"] == DEFAULT_EMBEDDING_MAX_TOKENS == 32768
+    assert embedding_limit["min"] == 1
 
 
 def test_management_skills_require_explicit_invocation_without_tool_approvals():

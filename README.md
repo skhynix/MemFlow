@@ -34,6 +34,7 @@ settings are shared across your projects.
 | Embedding API base URL | OpenAI-compatible base URL; MemFlow appends `/embeddings` |
 | Embedding model | Model identifier served by your endpoint |
 | Embedding dimensions | Positive integer output dimension |
+| Maximum embedding input tokens | Optional positive integer `embedding_max_tokens`; defaults to 32768. Long inputs use a prefix, with a shorter-prefix retry if the endpoint rejects the input length. |
 | Embedding API key | Optional; leave empty to omit the Authorization header |
 
 URLs cannot embed credentials or query strings. Use `/plugin configure` to select
@@ -68,6 +69,35 @@ The plugin targets Linux x86_64/arm64 (including Linux inside WSL) and macOS arm
 (Apple Silicon). Intel macOS and native Windows are unsupported.
 Installation CI targets Ubuntu x86_64; Linux arm64 and macOS arm64 require
 separate native installation checks before release.
+
+## Embedding input limits
+
+SDK and plugin requests share a default budget of 32,768 tokens, matching the
+Qwen3-Embedding 0.6B, 4B and 8B context size. This is an application default,
+not a guarantee about other models or server configurations. Override it with
+SDK `emb_max_tokens` (ahead of `VECTOR_EMBEDDING_MAX_TOKENS`) or the plugin's
+`embedding_max_tokens` setting when your endpoint has a different limit.
+Configured values must be positive integers; an empty SDK environment value
+uses the default. Batch sizes and worker counts must also be positive integers.
+
+Every dense embedding request keeps the beginning of the composed search text,
+including query instructions, up to four characters per budgeted token. Stored
+skill content is preserved. The character estimate is not a tokenizer: only a
+recognized input-token-limit error triggers up to three shorter-prefix retries,
+using 3.8, 3.6 and 3.4 characters per token. Inputs shorter than the estimated
+budget shrink proportionally too. Exhausted length retries raise an error even
+when the SDK allows hash fallback for other service failures. Batched requests
+use the same preprocessing and fall back to individual requests on failure.
+Async batches wait for every submitted embedding request, including individual
+fallback requests, before propagating a failure. CJK text and code may exceed
+the actual token limit despite the character estimate; lower the configured
+budget if length errors persist after retries.
+
+This policy replaces chunk averaging. Re-import skills into a new collection
+(or explicitly reseed a benchmark collection) to avoid mixing older vectors
+with the new representation. Changing the input budget also requires re-import
+for consistent vectors. Sparse retrieval and stored file-size limits are
+independent of this dense embedding budget.
 
 ## Manage stored skills
 

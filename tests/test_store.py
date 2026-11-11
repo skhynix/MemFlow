@@ -201,8 +201,6 @@ class TestQdrantStore:
         store._emb_dim = 8
         return store
 
-    # Multi-chunk text (sentence-per-word filler forces _split_text_by_tokens
-    # to emit several chunks at max_tokens=4).
     LONG_TEXT = "alpha word. " * 12
 
     def test_compute_emb_raises_in_strict_mode(self):
@@ -215,8 +213,8 @@ class TestQdrantStore:
                 with pytest.raises(RuntimeError, match="boom"):
                     store._compute_emb("deploy service")
 
-    def test_compute_emb_multi_chunk_raises_in_strict_mode(self):
-        """Test strict mode covers the multi-chunk zero-vector fallback path."""
+    def test_compute_emb_long_input_raises_in_strict_mode(self):
+        """Strict mode raises for truncated inputs too."""
         store = self._strict_store()
 
         with patch.dict(os.environ, {"MEMFLOW_EMBEDDING_STRICT": "on"}):
@@ -224,21 +222,13 @@ class TestQdrantStore:
                 with pytest.raises(RuntimeError, match="boom"):
                     store._compute_emb(self.LONG_TEXT, max_tokens=4)
 
-    def test_compute_emb_multi_chunk_zero_vector_fallback_default_off(self):
-        """Test default behavior is unchanged on the multi-chunk path: a
-        failed chunk becomes a zero vector and the mean still returns."""
+    def test_compute_emb_long_input_hash_fallback_default_off(self):
+        """A transport failure hashes the same prefix sent to the endpoint."""
         store = self._strict_store()
-
-        # Sanity: the fixture text really takes the multi-chunk path.
-        assert len(store._split_text_by_tokens(self.LONG_TEXT, 4)) > 1
-
         with patch.dict(os.environ, {"MEMFLOW_EMBEDDING_STRICT": "off"}):
             with patch("memflow.store.httpx.post", side_effect=RuntimeError("boom")):
                 emb = store._compute_emb(self.LONG_TEXT, max_tokens=4)
-
-        # Every chunk failed, so each became a zero vector; the mean is
-        # zeros of the right width, and nothing raised.
-        assert emb == [0.0] * 8
+        assert emb == store._hash_emb(self.LONG_TEXT[:16], 8)
 
     def test_compute_emb_async_raises_in_strict_mode(self):
         """Test the async single-chunk path raises too — seeding writes
@@ -255,8 +245,8 @@ class TestQdrantStore:
                 with pytest.raises(RuntimeError, match="boom"):
                     asyncio.run(store._compute_emb_async("deploy service"))
 
-    def test_compute_emb_async_multi_chunk_raises_in_strict_mode(self):
-        """Test the async multi-chunk zero-vector path also raises strict."""
+    def test_compute_emb_async_long_input_raises_in_strict_mode(self):
+        """Async strict mode raises for truncated inputs too."""
         import asyncio
 
         store = self._strict_store()

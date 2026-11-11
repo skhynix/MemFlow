@@ -11,6 +11,10 @@ import httpx
 import pytest
 from qdrant_client import QdrantClient, models
 
+from memflow.embedding_limits import (
+    DEFAULT_EMBEDDING_MAX_TOKENS,
+    EmbeddingInputTooLong,
+)
 from memflow.plugin_config import ConfigurationError, PluginSettings
 from memflow.plugin_services import (
     ServiceError,
@@ -45,6 +49,39 @@ def test_configuration_transports_ignore_legacy_credentials(values, transport, p
     assert settings.qdrant_api_key == settings.embedding_api_key == ""
     assert settings.embedding_model == values["embedding_model"]
     assert settings.qdrant_collection == "memflow_skills"
+    assert settings.embedding_max_tokens == DEFAULT_EMBEDDING_MAX_TOKENS == 32768
+
+
+@pytest.mark.parametrize(
+    "transport,prefix", [("hook", "CLAUDE_PLUGIN_OPTION_"), ("mcp", "MEMFLOW_PLUGIN_")]
+)
+@pytest.mark.parametrize("configured", [None, "8192"])
+def test_embedding_limit_transport_ignores_legacy_tuning(
+    values, transport, prefix, configured
+):
+    env = {prefix + k.upper(): v for k, v in values.items()}
+    env["VECTOR_EMBEDDING_MAX_TOKENS"] = "secret"
+    other_prefix = "MEMFLOW_PLUGIN_" if transport == "hook" else "CLAUDE_PLUGIN_OPTION_"
+    env[other_prefix + "EMBEDDING_MAX_TOKENS"] = "secret"
+    if configured is not None:
+        env[prefix + "EMBEDDING_MAX_TOKENS"] = configured
+    settings = PluginSettings.from_environment(transport, env)
+    assert settings.embedding_max_tokens == (8192 if configured else 32768)
+
+
+@pytest.mark.parametrize("limit", ["1", "8192", 32768])
+def test_embedding_limit_accepts_positive_integers(values, limit):
+    settings = PluginSettings.from_values({**values, "embedding_max_tokens": limit})
+    assert settings.embedding_max_tokens == int(limit)
+
+
+@pytest.mark.parametrize(
+    "bad", ["0", "-1", "3.5", "NaN", "Infinity", "secret", "", True, 2.5, None]
+)
+def test_invalid_embedding_limit_is_sanitized(values, bad):
+    with pytest.raises(ConfigurationError, match="embedding_max_tokens") as caught:
+        PluginSettings.from_values({**values, "embedding_max_tokens": bad})
+    assert "secret" not in str(caught.value)
 
 
 @pytest.mark.parametrize(
@@ -247,6 +284,8 @@ def test_status_reports_original_and_effective_embedding_dimensions(
     [
         (401, "authentication_failed"),
         (403, "authentication_failed"),
+        (400, "unavailable"),
+        (422, "unavailable"),
         (500, "unavailable"),
     ],
 )
@@ -264,6 +303,47 @@ def test_embedding_http_failure_is_sanitized(settings, code, expected):
         report = service_status(settings)
     assert report["embedding"]["state"] == expected
     assert "secret" not in str(report)
+
+
+@pytest.mark.parametrize("code", [400, 422])
+def test_embedding_token_limit_error_is_typed_and_sanitized(settings, code):
+    response = httpx.Response(
+        code,
+        json={
+            "error": {
+                "code": "context_length_exceeded",
+                "message": "Input exceeds the maximum context length: secret input.",
+            }
+        },
+        request=httpx.Request("POST", "http://secret"),
+    )
+    with patch("memflow.plugin_services.httpx.Client") as client:
+        post = client.return_value.__enter__.return_value.post
+        post.return_value = response
+        with pytest.raises(EmbeddingInputTooLong) as caught:
+            strict_embedding(settings, "private skill content")
+        post.assert_called_once()
+        client.assert_called_once_with(timeout=5.0, trust_env=False)
+    assert str(caught.value) == "Embedding input exceeds the token limit."
+    assert caught.value.__cause__ is None
+    assert caught.value.__suppress_context__ is True
+
+
+@pytest.mark.parametrize(
+    "error,expected",
+    [
+        (httpx.ConnectError("secret"), "unavailable"),
+        (httpx.ReadTimeout("secret"), "timeout"),
+    ],
+)
+def test_embedding_transport_failures_remain_service_errors(settings, error, expected):
+    with patch("memflow.plugin_services.httpx.Client") as client:
+        client.return_value.__enter__.return_value.post.side_effect = error
+        with pytest.raises(ServiceError) as caught:
+            strict_embedding(settings, "private skill content")
+        client.assert_called_once_with(timeout=5.0, trust_env=False)
+    assert caught.value.code == expected
+    assert "secret" not in str(caught.value)
 
 
 def test_add_fails_visibly_if_embedding_fails_after_health(
@@ -300,6 +380,7 @@ def test_plugin_manager_never_loads_dotenv_or_inherited_tuning(
     assert manager.store._api_key is None
     assert manager.store._emb_api_key == ""
     assert manager.store._emb_dim == 3
+    assert manager.store._emb_max_tokens == DEFAULT_EMBEDDING_MAX_TOKENS
     assert not manager._hybrid_search_enabled
     with patch.object(manager, "_get_rerank_pipeline", side_effect=AssertionError):
         assert manager.search_skills("task", top_k=3) == []
@@ -316,17 +397,24 @@ def test_invalid_bundle_configuration(values, name, bad):
         PluginSettings.from_values({**values, name: bad})
 
 
-def test_mcp_environment_passes_limits_to_runtime(values, monkeypatch):
+@pytest.mark.parametrize(
+    "transport,prefix", [("hook", "CLAUDE_PLUGIN_OPTION_"), ("mcp", "MEMFLOW_PLUGIN_")]
+)
+def test_environment_passes_limits_to_runtime(values, monkeypatch, transport, prefix):
     import memflow.plugin_services as services
     from memflow.bundles import BundleLimits
 
-    env = {"MEMFLOW_PLUGIN_" + k.upper(): v for k, v in values.items()}
-    env.update(
-        MEMFLOW_PLUGIN_SKILL_MAX_BYTES="20",
-        MEMFLOW_PLUGIN_SKILL_MAX_FILES="2",
-        MEMFLOW_PLUGIN_QDRANT_MAX_REQUEST_BYTES="500",
-    )
-    settings = PluginSettings.from_environment("mcp", env)
+    env = {
+        prefix + k.upper(): v
+        for k, v in {
+            **values,
+            "embedding_max_tokens": "8192",
+            "skill_max_bytes": "20",
+            "skill_max_files": "2",
+            "qdrant_max_request_bytes": "500",
+        }.items()
+    }
+    settings = PluginSettings.from_environment(transport, env)
     monkeypatch.setattr(
         services,
         "_inspect_collection",
@@ -336,3 +424,60 @@ def test_mcp_environment_passes_limits_to_runtime(values, monkeypatch):
     manager = create_plugin_manager(settings)
     assert manager.bundle_limits == BundleLimits(20, 2)
     assert manager.store._max_request_bytes == 500
+    assert manager.store._emb_max_tokens == 8192
+
+
+def test_status_reports_token_limit_error(settings):
+    with (
+        patch(
+            "memflow.plugin_services.collection_health", return_value={"state": "ready"}
+        ),
+        patch(
+            "memflow.plugin_services._embedding_result",
+            side_effect=EmbeddingInputTooLong("safe"),
+        ),
+    ):
+        report = service_status(settings)
+    assert report["embedding"]["state"] == "input_too_long"
+
+
+def test_plugin_retries_tei_context_error(settings):
+    from memflow.plugin_services import _PluginStore
+    from memflow.store import VectorStore
+
+    store = object.__new__(_PluginStore)
+    store._settings = settings
+    VectorStore.__init__(
+        store,
+        settings.embedding_model,
+        settings.embedding_base_url,
+        settings.embedding_api_key,
+        settings.embedding_dimensions,
+        emb_max_tokens=32768,
+        strict_embedding=True,
+    )
+    lengths = []
+
+    def post(*args, **kwargs):
+        length = len(kwargs["json"]["input"])
+        lengths.append(length)
+        if length > 32768:
+            return httpx.Response(
+                422,
+                json={
+                    "message": "Input validation error: `inputs` must have less than 8192 tokens. Given: 8250",
+                    "code": 422,
+                    "type": "validation",
+                },
+                request=httpx.Request("POST", "http://embedding"),
+            )
+        return httpx.Response(
+            200,
+            json={"data": [{"embedding": [1.0] * settings.embedding_dimensions}]},
+            request=httpx.Request("POST", "http://embedding"),
+        )
+
+    with patch("memflow.plugin_services.httpx.Client") as client:
+        client.return_value.__enter__.return_value.post.side_effect = post
+        assert store._compute_emb("x" * 33000) == [1.0] * settings.embedding_dimensions
+    assert lengths == [33000, 31350]
