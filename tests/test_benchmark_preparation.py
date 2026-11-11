@@ -237,6 +237,35 @@ def test_seed_complete_reuse_and_mode_share_collection(dataset, backend):
     assert set(backend.collections[name]["sparse"]) == {"sparse"}
 
 
+@pytest.mark.parametrize("suite", ["skillret", "skillreason"])
+def test_long_corpus_content_is_preserved_and_fingerprinted(
+    dataset, backend, monkeypatch, suite
+):
+    monkeypatch.setenv("VECTOR_EMBEDDING_MAX_TOKENS", "8")
+    content = "full skill content\n" * 8000
+    id_key = "id" if suite == "skillret" else "skill_id"
+    content_key = "skill_md" if suite == "skillret" else "body"
+    gold_key = "skill_ids" if suite == "skillret" else "positive_ids"
+    row = {id_key: "a", "name": "A", content_key: content}
+    write_jsonl(dataset.corpus_path, [row])
+    write_jsonl(dataset.queries_path, [{"id": "q", "query": "first", gold_key: ["a"]}])
+    dataset = prep.Dataset(suite, dataset.corpus_path, dataset.queries_path)
+
+    with prep.prepared_benchmark(dataset) as result:
+        original_name = result.collection_name
+    stored = backend.collections[original_name]["records"]["a"]
+    assert stored.content == content.strip()
+
+    row[content_key] = content + "changed tail"
+    write_jsonl(dataset.corpus_path, [row])
+    with prep.prepared_benchmark(dataset) as result:
+        assert result.collection_name != original_name
+        stored = backend.collections[result.collection_name]["records"]["a"]
+        assert stored.content == row[content_key]
+    assert original_name in backend.collections
+    assert backend.deleted == []
+
+
 def test_partial_collection_seeds_only_missing(dataset, backend):
     with prep.prepared_benchmark(dataset) as result:
         name = result.collection_name

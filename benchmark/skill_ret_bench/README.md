@@ -80,6 +80,20 @@ This clones the HuggingFace repository to `benchmark/skill_ret_bench/data/SKILLR
 
 ## Usage
 
+### Content and existing collections
+
+Seeding preserves full corpus content. The dense embedding layer applies the
+central `VECTOR_EMBEDDING_MAX_TOKENS` limit to embedding input without shortening
+the stored content. The former `--max-text-tokens` CLI option and explicit
+`max_text_tokens` API values are rejected with a migration message; remove them
+and configure the central limit instead.
+
+Existing skills and vectors are reused by ID, so rerunning seeding does not
+update previously shortened payloads or regenerate vectors. Migration requires
+**a new collection** (set `QDRANT_COLLECTION_NAME`) or **`--clear-existing`**
+when seeding. Reseed again after changing the embedding limit to keep vectors
+consistent with the current configuration.
+
 ### Seed corpus only
 
 ```bash

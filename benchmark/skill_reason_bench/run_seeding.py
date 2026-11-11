@@ -158,7 +158,6 @@ def _print_summary(
     print(f"Corpus size: {corpus_size}")
     print(f"Seeded: {seed_stats.get('num_seeded', 0)}")
     print(f"Reused: {seed_stats.get('num_reused', 0)}")
-    print(f"Truncated: {seed_stats.get('num_truncated', 0)}")
     print(f"Skipped: {seed_stats.get('num_skipped', 0)}")
     print(f"Deleted: {seed_stats.get('num_deleted', 0)}")
     print(f"Missing after seeding: {seed_stats.get('num_missing', 0)}")

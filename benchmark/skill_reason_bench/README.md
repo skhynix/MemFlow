@@ -69,11 +69,12 @@ fails loudly). Smoke corpora outside the download layout have no `stats.json`
 beside them and skip the check with a notice; `--skip-verify` is the explicit
 escape hatch on all three runners.
 
-## Official retrieval protocol
+## Retrieval protocol
 
-This harness reproduces the dataset's official *evaluation* protocol (it
-measures MemFlow retrieval as a baseline — it does not reproduce the SkillReason
-model's training):
+This harness measures MemFlow retrieval using the dataset's official query
+instruction and metrics. Document input limits follow MemFlow's central dense
+embedding configuration, so this is not an exact reproduction of the official
+document preprocessing or the SkillReason model's training:
 
 - **Full-corpus ranking**: rank all 61,228 skills per query; a hit is an exact
   `skill_id` match against `positive_ids`.
@@ -84,12 +85,10 @@ model's training):
   reads the env once at init), so seeded corpus embeddings stay valid and an
   explicit `VECTOR_EMBEDDING_QUERY_INSTRUCTION` in `.env`/shell overrides the
   built-in constant.
-- **Document cap of 2,048 tokens**: implemented as a 7,000-character budget on
-  the composed `description + body` content (≈3.5 chars/token, rounded down to
-  leave room for the name/description fields `skill_search_text` prepends).
-  This is an approximation of the official token cap, not a tokenizer-exact
-  boundary. The seeding stats report how many corpus documents hit the cap
-  (`num_truncated`).
+- **Full corpus content**: the composed `description + body` is stored in full.
+  The dense embedding layer applies `VECTOR_EMBEDDING_MAX_TOKENS` centrally to
+  embedding input, without shortening stored content. There is no separate
+  benchmark document cap.
 - **Official metrics**: Recall@{1,5,10,20}, NDCG@10, MRR@20, computed exactly
   like the dataset's bundled `evaluate.py` (single-gold NDCG with IDCG = 1;
   MRR window of 20). Retrieval always fetches at least top-20 so the official
@@ -101,8 +100,7 @@ model's training):
 # 1. Download + checksum-verify (one-time, ~537 MB)
 uv run benchmark/skill_reason_bench/download_data.py
 
-# 2. Seed the full corpus (≈61k documents at ~2k tokens each — roughly twice
-#    the SkillRouter hard-pool embedding cost; budget accordingly)
+# 2. Seed the full corpus (embedding cost depends on the central input limit)
 uv run benchmark/skill_reason_bench/run_seeding.py \
     --user-id benchmark --clear-existing --embedding-batch-size 256
 
@@ -110,6 +108,12 @@ uv run benchmark/skill_reason_bench/run_seeding.py \
 uv run benchmark/skill_reason_bench/run_retrieval.py \
     --user-id benchmark --k-values 1 5 10 20
 ```
+
+Existing skills and vectors are reused by ID. Migration requires **a new
+collection** (set `QDRANT_COLLECTION_NAME`) or **`--clear-existing`** when seeding
+to replace previously shortened payloads and regenerate vectors. Rerunning
+without clearing does not apply the new input policy to existing IDs. Reseed
+after changing the central embedding limit as well.
 
 `--clear-existing` clears through the bulk store primitives (id-only listing
 plus one batched `delete_many`), so even a full 61k reseed clears in seconds
@@ -176,10 +180,13 @@ outputs regenerable from any saved results JSON, not sources.
 
 ## Baseline result
 
-MemFlow dense retrieval on the full corpus (61,228 skills; 42.5% of documents
-truncated by the official content cap), Qwen3-Embedding-4B via a vLLM
-embedding server, all 3,729 queries, official query instruction. Official
-metrics re-scored bit-identical by the dataset's own `evaluate.py`:
+This historical run used the previous benchmark document preprocessing and
+has not been rerun with the central embedding limit. Its scores are not directly
+comparable to runs using the current input policy.
+
+MemFlow dense retrieval on the full corpus (61,228 skills), Qwen3-Embedding-4B
+via a vLLM embedding server, all 3,729 queries, official query instruction.
+Official metrics re-scored bit-identical by the dataset's own `evaluate.py`:
 
 | Recall@1 | Recall@5 | Recall@10 | Recall@20 | NDCG@10 | MRR@20 |
 |----------|----------|-----------|-----------|---------|--------|

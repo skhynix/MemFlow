@@ -101,12 +101,7 @@ def _parse_args() -> argparse.Namespace:
         "--max-text-tokens",
         type=int,
         default=None,
-        help=(
-            "Truncate each skill's content to roughly this many tokens "
-            "(char-based estimate) before seeding, so long texts don't blow "
-            "past the embedding server's context window. Default: read "
-            "VECTOR_EMBEDDING_MAX_TOKENS from env, else 8192."
-        ),
+        help="Removed: use VECTOR_EMBEDDING_MAX_TOKENS for dense embedding input.",
     )
     parser.add_argument(
         "--results-dir",
@@ -119,7 +114,14 @@ def _parse_args() -> argparse.Namespace:
         default=None,
         help="Results filename (default: auto-generated timestamp)",
     )
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.max_text_tokens is not None:
+        parser.error(
+            "--max-text-tokens is no longer supported. Remove it and configure "
+            "VECTOR_EMBEDDING_MAX_TOKENS for the central dense embedding limit; "
+            "use a new collection or --clear-existing to regenerate existing vectors."
+        )
+    return args
 
 
 def _results_path(results_dir: Path, filename: str | None) -> Path:
@@ -143,7 +145,6 @@ def _print_summary(
     print(f"Reused: {seed_stats.get('num_reused', 0)}")
     print(f"Skipped: {seed_stats.get('num_skipped', 0)}")
     print(f"Deleted: {seed_stats.get('num_deleted', 0)}")
-    print(f"Truncated: {seed_stats.get('num_truncated', 0)}")
     print(f"Execution time: {execution_time:.3f}s")
 
 
@@ -178,7 +179,6 @@ def main() -> None:
             max_records=args.max_records,
             max_workers=args.max_workers,
             use_sync=args.sync,
-            max_text_tokens=args.max_text_tokens,
         )
     )
 

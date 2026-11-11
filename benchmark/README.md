@@ -41,6 +41,12 @@ or reranker settings reuses the existing vectors. Interrupted preparation resume
 with missing documents, and incomplete corpora cannot proceed to evaluation.
 Old collections are not deleted automatically.
 
+Both datasets retain full document content for storage and sparse retrieval.
+Only dense embedding requests apply the shared input budget, defaulting to
+32,768 tokens or a positive `VECTOR_EMBEDDING_MAX_TOKENS` override. The budget
+and embedding policy are part of the collection identity, so adopting the
+prefix policy selects a new collection even when the corpus is unchanged.
+
 To discard the selected prepared collection and embed its corpus again:
 
 ```bash
@@ -95,9 +101,13 @@ For detailed instructions, see [skill_ret_bench/README.md](skill_ret_bench/READM
 The `skill_reason_bench` subdirectory evaluates **MemFlow retrieval** against
 SkillReason-Bench, whose 3,729 queries are concise, **implicit** user requests
 over a cross-domain corpus of 61,228 skills — each query has exactly one gold
-skill, so the harness reports single-gold metrics and reproduces the dataset's
-official protocol (query instruction, 2,048-token document cap,
-Recall@{1,5,10,20}/NDCG@10/MRR@20).
+skill. The harness uses the official query instruction and reports single-gold
+metrics (Recall@{1,5,10,20}/NDCG@10/MRR@20). Both benchmarks preserve full
+corpus content and delegate embedding input limits to the dense embedding layer.
+The individual seeding scripts reuse existing vectors by ID: migrating requires
+a new collection or `--clear-existing` to regenerate stored content and vectors.
+The unified command selects a compatible collection automatically as described
+above.
 
 - **Location**: `benchmark/skill_reason_bench/`
 - **Source**: HuggingFace dataset `donghongjiang/skillreason-bench`

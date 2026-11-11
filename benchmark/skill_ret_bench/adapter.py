@@ -6,51 +6,14 @@
 from __future__ import annotations
 
 import json
-import os
 from collections import Counter
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Iterator
 
 from memflow import MemFlow, SkillRecord
 
 SKILL_RET_CORPUS_SOURCE = "SkillRet"
-
-# Rough chars-per-token ratio for the char-based token estimate used when
-# truncating long skill texts before seeding. Qwen3 BPE averages ~3.5 chars
-# per token for English-ish content; we err on the low side so the truncation
-# point stays safely under the embedding server's context window.
-_CHARS_PER_TOKEN = 3.5
-
-
-def _resolve_max_text_tokens(explicit: int | None) -> int:
-    """Resolve the per-text token cap from arg, env, or default."""
-    if explicit is not None:
-        return explicit
-    for env_name in ("VECTOR_EMBEDDING_MAX_TOKENS",):
-        val = os.getenv(env_name)
-        if val:
-            try:
-                return int(val)
-            except ValueError:
-                pass
-    return 8192
-
-
-def _truncate_record_content(
-    record: SkillRetRecord, max_tokens: int
-) -> tuple[SkillRetRecord, bool]:
-    """Truncate ``record.content`` to ~``max_tokens`` if it exceeds the cap.
-
-    Returns ``(possibly_new_record, was_truncated)``. Char-based estimate;
-    truncation preserves the beginning of the skill (front matter + first
-    steps), which carries the most signal for retrieval.
-    """
-    max_chars = int(max_tokens * _CHARS_PER_TOKEN)
-    if len(record.content) <= max_chars:
-        return record, False
-    truncated = replace(record, content=record.content[:max_chars])
-    return truncated, True
 
 
 @dataclass
@@ -76,7 +39,6 @@ class CorpusSeedStats:
     num_reused: int = 0
     num_skipped: int = 0
     num_deleted: int = 0
-    num_truncated: int = 0
     category_counts: dict[str, int] = field(default_factory=dict)
 
     @property
@@ -261,16 +223,20 @@ async def seed_skill_ret_corpus(
         max_workers: Max concurrent embedding/upsert requests (async mode only)
         use_sync: Use synchronous ``memflow.add`` instead of ``memflow.add_async``
             (ignores ``max_workers``)
-        max_text_tokens: Truncate each skill's content to roughly this many
-            tokens (char-based estimate, ~3.5 chars/token) before seeding.
-            Long texts sent whole to the batch embedding endpoint can exceed
-            the server's context window and stall the whole batch; truncating
-            up-front keeps every batch request within the safe limit. ``None``
-            (default) reads ``VECTOR_EMBEDDING_MAX_TOKENS`` from the environment, else 8192.
+        max_text_tokens: Removed benchmark content limit. Explicit values raise
+            ValueError; configure VECTOR_EMBEDDING_MAX_TOKENS in the dense
+            embedding layer instead. Full corpus content is preserved.
 
     Returns:
         CorpusSeedStats with seeding statistics
     """
+    if max_text_tokens is not None:
+        raise ValueError(
+            "max_text_tokens is no longer supported. Remove it and configure "
+            "VECTOR_EMBEDDING_MAX_TOKENS for the central dense embedding limit; "
+            "corpus content is stored in full. Use a new collection or "
+            "--clear-existing to regenerate existing vectors."
+        )
     corpus_path = Path(corpus_path)
     if not corpus_path.exists():
         raise FileNotFoundError(f"Corpus path not found: {corpus_path}")
@@ -299,7 +265,6 @@ async def seed_skill_ret_corpus(
         print(f"Reusing existing skills by ID ({len(existing_ids)} available)")
 
     categories: Counter[str] = Counter()
-    max_tokens = _resolve_max_text_tokens(max_text_tokens)
     print("Streaming skills from JSONL...")
 
     # Collect skills to seed
@@ -314,10 +279,6 @@ async def seed_skill_ret_corpus(
         if not clear_existing and record.id in existing_ids:
             stats.num_reused += 1
             continue
-
-        record, was_truncated = _truncate_record_content(record, max_tokens)
-        if was_truncated:
-            stats.num_truncated += 1
 
         skill = skill_ret_record_to_skill(record, user_id=user_id)
         skills_to_seed.append(skill)

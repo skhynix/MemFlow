@@ -18,9 +18,9 @@ Each skill record has the schema::
      "author": "...", "repo_slug": "...", "path": "...",
      "github_url": "...", "skillsmp_url": "...", "stars": <int>}
 
-The official protocol encodes queries with the Qwen3-Embedding asymmetric
-instruction prefix and skill documents as plain text under a 2,048-token cap;
-the constants below implement that protocol for MemFlow.
+Queries use the official Qwen3-Embedding asymmetric instruction prefix.
+Full corpus content is preserved; the dense embedding layer centrally limits
+embedding input rather than applying a benchmark-specific document cap.
 """
 
 from __future__ import annotations
@@ -44,15 +44,6 @@ SKILL_REASON_QUERY_INSTRUCTION = (
     "Given a task description, retrieve the most relevant skill document "
     "that would help an agent complete the task"
 )
-
-# Official protocol caps each skill document at 2,048 tokens. We approximate
-# that with a character budget on the composed content (description + body)
-# BEFORE tokenization: Qwen3 BPE averages ~3.5 chars/token for English-ish
-# content, so 2,048 tokens is ~7,200 chars; we err on the low side at 7,000 so
-# the extra fields skill_search_text prepends (name/description/category) keep
-# the final embedded text within the official window. This is an approximation
-# of a token budget, not the tokenizer-exact boundary.
-SKILL_REASON_CONTENT_MAX_CHARS = 7_000
 
 
 @dataclass
@@ -78,7 +69,6 @@ class CorpusSeedStats:
     num_reused: int = 0
     num_skipped: int = 0
     num_deleted: int = 0
-    num_truncated: int = 0
     num_missing: int = 0
     missing_ids_sample: list[str] = field(default_factory=list)
 
@@ -136,13 +126,12 @@ def iter_jsonl_records(path: str | Path) -> Iterator[dict[str, Any]]:
 def normalize_skill_reason_record(raw: dict[str, Any]) -> SkillReasonRecord:
     """Normalize a raw SkillReason-Bench skill record.
 
-    The official document rendering concatenates name, description, and body
-    under the 2,048-token cap. Here the store's ``skill_search_text`` already
-    prepends ``title``/``name``/``description``/``category`` from the skill
-    fields and metadata, so the composed ``content`` carries
-    ``description + "\\n\\n" + body`` capped at
-    ``SKILL_REASON_CONTENT_MAX_CHARS``. Corpus source metadata (``stars``,
-    ``github_url``, ``repo_slug``, ``author``, ``path``) is preserved verbatim
+    The store's ``skill_search_text`` prepends
+    ``title``/``name``/``description``/``category`` from the skill fields and
+    metadata. The composed ``content`` preserves the full
+    ``description + "\\n\\n" + body``; only the dense embedding layer limits
+    embedding input. Corpus source metadata (``stars``, ``github_url``,
+    ``repo_slug``, ``author``, ``path``) is preserved verbatim
     for later utility/popularity analysis; ``stars`` in particular is a
     popularity confound we want available downstream.
     """
@@ -176,28 +165,6 @@ def normalize_skill_reason_record(raw: dict[str, Any]) -> SkillReasonRecord:
         tags=[],
         metadata=metadata,
     )
-
-
-def truncate_skill_reason_content(
-    record: SkillReasonRecord,
-) -> tuple[SkillReasonRecord, bool]:
-    """Apply the official document cap to a normalized record.
-
-    Returns ``(possibly_new_record, was_truncated)``. Kept separate from
-    normalization so tests and stats can observe the truncation rate of the
-    corpus under the official budget.
-    """
-    if len(record.content) <= SKILL_REASON_CONTENT_MAX_CHARS:
-        return record, False
-    truncated = SkillReasonRecord(
-        id=record.id,
-        title=record.title,
-        content=record.content[:SKILL_REASON_CONTENT_MAX_CHARS],
-        category=record.category,
-        tags=list(record.tags),
-        metadata=dict(record.metadata),
-    )
-    return truncated, True
 
 
 def iter_skill_reason_records(path: str | Path) -> Iterator[SkillReasonRecord]:
@@ -362,8 +329,7 @@ async def seed_skill_reason_corpus(
         embedding_batch_size: Number of texts per embedding API request.
 
     Returns:
-        CorpusSeedStats with seeding statistics (``num_truncated`` records how
-        many documents hit the official content cap)
+        CorpusSeedStats with seeding statistics
     """
     corpus_paths = _resolve_corpus_paths(corpus_path)
     stats = CorpusSeedStats(
@@ -418,10 +384,7 @@ async def seed_skill_reason_corpus(
                 reused_ids.add(record.id)
                 continue
 
-            capped, was_truncated = truncate_skill_reason_content(record)
-            if was_truncated:
-                stats.num_truncated += 1
-            skill = skill_reason_record_to_skill(capped, user_id=user_id)
+            skill = skill_reason_record_to_skill(record, user_id=user_id)
             skills_to_seed.append(skill)
 
             if len(skills_to_seed) >= batch_size:
@@ -497,7 +460,7 @@ async def seed_skill_reason_corpus(
     print()
     print(
         f"Corpus seeding complete: {stats.num_seeded} seeded, "
-        f"{stats.num_reused} reused, {stats.num_truncated} truncated "
+        f"{stats.num_reused} reused "
         f"({stats.num_skipped} skipped)\n"
     )
     return stats

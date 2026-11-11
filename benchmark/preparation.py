@@ -199,20 +199,16 @@ def _document_config() -> dict[str, Any]:
     }
 
 
-def _records(dataset: Dataset, max_tokens: int) -> Iterator[SkillRecord]:
+def _records(dataset: Dataset) -> Iterator[SkillRecord]:
     for raw in _jsonl(dataset.corpus_path):
         key = "id" if dataset.suite == "skillret" else "skill_id"
         if not isinstance(raw.get(key), str) or not raw[key].strip():
             raise PreparationError("Corpus IDs must be nonempty strings.")
         if dataset.suite == "skillret":
-            record, _ = ret._truncate_record_content(
-                ret.normalize_skill_ret_record(raw), max_tokens
-            )
+            record = ret.normalize_skill_ret_record(raw)
             skill = ret.skill_ret_record_to_skill(record, USER_ID)
         else:
-            record, _ = reason.truncate_skill_reason_content(
-                reason.normalize_skill_reason_record(raw)
-            )
+            record = reason.normalize_skill_reason_record(raw)
             skill = reason.skill_reason_record_to_skill(record, USER_ID)
         if not skill.content.strip():
             raise PreparationError(f"Corpus record {skill.id!r} has no content.")
@@ -226,7 +222,7 @@ def _fingerprint(dataset: Dataset, config: dict[str, Any]) -> tuple[str, set[str
     )
     # Sorting small per-record digests makes harmless corpus reordering reusable.
     records: dict[str, str] = {}
-    for record in _records(dataset, config["max_tokens"]):
+    for record in _records(dataset):
         if record.id in records:
             raise PreparationError(f"Duplicate corpus ID: {record.id}")
         payload = {
@@ -335,10 +331,10 @@ def _create_collection(store: QdrantStore, config: dict[str, Any]) -> None:
 
 
 async def _seed_missing(
-    store: QdrantStore, dataset: Dataset, config: dict[str, Any], missing: set[str]
+    store: QdrantStore, dataset: Dataset, missing: set[str]
 ) -> None:
     batch: list[SkillRecord] = []
-    for record in _records(dataset, config["max_tokens"]):
+    for record in _records(dataset):
         if record.id in missing:
             batch.append(record)
         if len(batch) == 100:
@@ -439,7 +435,7 @@ def prepared_benchmark(
                 flush=True,
             )
             if missing:
-                asyncio.run(_seed_missing(store, dataset, config, missing))
+                asyncio.run(_seed_missing(store, dataset, missing))
             if _existing_ids(store, expected) != expected:
                 raise PreparationError(
                     "Benchmark corpus remains incomplete; evaluation was not started. Rerun to seed missing records."

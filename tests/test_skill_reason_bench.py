@@ -18,11 +18,9 @@ from types import SimpleNamespace
 import pytest
 
 from benchmark.skill_reason_bench.adapter import (
-    SKILL_REASON_CONTENT_MAX_CHARS,
     normalize_skill_reason_record,
     seed_skill_reason_corpus,
     skill_reason_record_to_skill,
-    truncate_skill_reason_content,
 )
 from benchmark.skill_reason_bench.evaluation import (
     compute_official_metrics,
@@ -58,27 +56,41 @@ def test_search_text_keeps_name_description_and_body() -> None:
     assert skill.metadata["skill"]["github_url"] == raw["github_url"]
 
 
-def test_content_cap_truncates_to_official_budget() -> None:
-    raw = {
-        "skill_id": "skill-id",
-        "name": "long-skill",
-        "description": "D" * 100,
-        "body": "B" * (SKILL_REASON_CONTENT_MAX_CHARS * 3),
-    }
+@pytest.mark.parametrize("use_sync", [False, True])
+@pytest.mark.parametrize("clear_existing", [False, True])
+def test_seed_preserves_full_content(tmp_path, monkeypatch, use_sync, clear_existing):
+    monkeypatch.setenv("VECTOR_EMBEDDING_MAX_TOKENS", "8")
+    body = "Long body 한글 " * 4_000 + "TAIL"
+    records = [
+        {
+            "skill_id": f"s_{i}",
+            "name": "Long",
+            "description": "Description",
+            "body": body,
+        }
+        for i in range(3)
+    ]
+    corpus = tmp_path / "skills.jsonl"
+    corpus.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    store = _RecordingStore(["s_0"] if clear_existing else [])
 
-    record = normalize_skill_reason_record(raw)
-    capped, was_truncated = truncate_skill_reason_content(record)
+    stats = asyncio.run(
+        seed_skill_reason_corpus(
+            _RecordingMemFlow(store),
+            "benchmark",
+            corpus,
+            batch_size=2,
+            use_sync=use_sync,
+            clear_existing=clear_existing,
+        )
+    )
 
-    assert was_truncated
-    assert len(capped.content) == SKILL_REASON_CONTENT_MAX_CHARS
-    # The cap is only applied via truncate_skill_reason_content, so normalization
-    # keeps the full text observable (and short docs pass through untouched).
-    assert len(record.content) > SKILL_REASON_CONTENT_MAX_CHARS
-
-    short = normalize_skill_reason_record({**raw, "body": "short body"})
-    passed, truncated = truncate_skill_reason_content(short)
-    assert not truncated
-    assert passed.content == short.content
+    assert stats.num_seeded == 3
+    assert stats.num_deleted == int(clear_existing)
+    assert stats.num_missing == 0
+    assert [skill.content for skill in store.added] == ["Description\n\n" + body] * 3
+    assert all(body in skill_search_text(skill) for skill in store.added)
+    assert "num_truncated" not in stats.to_dict()
 
 
 def test_loader_maps_positive_ids_to_relevant_set(tmp_path) -> None:

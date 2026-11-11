@@ -145,10 +145,93 @@ class _RecordingMemFlow:
         self.store = store
         self.added: list = []
 
+    def add(self, skill) -> dict:
+        records = skill if isinstance(skill, list) else [skill]
+        self.added.extend(records)
+        return {"num_seeded": len(records), "num_skipped": 0}
+
     async def add_async(self, skill, max_workers: int = 4) -> dict:
         records = skill if isinstance(skill, list) else [skill]
         self.added.extend(records)
         return {"num_seeded": len(records), "num_skipped": 0}
+
+
+@pytest.mark.parametrize("use_sync", [False, True])
+@pytest.mark.parametrize("clear_existing", [False, True])
+@pytest.mark.parametrize("token_limit", [None, "8"])
+def test_seed_preserves_full_content(
+    tmp_path, monkeypatch, use_sync, clear_existing, token_limit
+):
+    if token_limit is None:
+        monkeypatch.delenv("VECTOR_EMBEDDING_MAX_TOKENS", raising=False)
+    else:
+        monkeypatch.setenv("VECTOR_EMBEDDING_MAX_TOKENS", token_limit)
+    body = "Long body 한글 " * 4_000 + "TAIL"
+    records = [{"id": f"s_{i}", "name": "Long", "skill_md": body} for i in range(3)]
+    corpus = tmp_path / "skills.jsonl"
+    corpus.write_text("\n".join(json.dumps(r) for r in records), encoding="utf-8")
+    store = _RecordingStore(["s_0"] if clear_existing else [])
+    memflow = _RecordingMemFlow(store)
+
+    stats = asyncio.run(
+        seed_skill_ret_corpus(
+            memflow,
+            "benchmark",
+            corpus,
+            batch_size=2,
+            use_sync=use_sync,
+            clear_existing=clear_existing,
+        )
+    )
+
+    assert stats.num_seeded == 3
+    assert stats.num_deleted == int(clear_existing)
+    assert [skill.content for skill in memflow.added] == [body] * 3
+    assert all(body in skill_search_text(skill) for skill in memflow.added)
+    assert "num_truncated" not in stats.to_dict()
+
+
+@pytest.mark.parametrize("max_text_tokens", [0, 8, 8192])
+def test_seed_rejects_removed_content_limit_before_store_access(
+    tmp_path, max_text_tokens
+):
+    corpus = _write_corpus(tmp_path)
+    store = _RecordingStore(["s_001"])
+    memflow = _RecordingMemFlow(store)
+
+    with pytest.raises(ValueError, match="VECTOR_EMBEDDING_MAX_TOKENS"):
+        asyncio.run(
+            seed_skill_ret_corpus(
+                memflow,
+                "benchmark",
+                corpus,
+                clear_existing=True,
+                max_text_tokens=max_text_tokens,
+            )
+        )
+
+    assert store.list_ids_calls == 0
+    assert store.delete_many_calls == []
+    assert memflow.added == []
+
+
+@pytest.mark.parametrize("max_text_tokens", ["0", "8", "8192"])
+def test_seeding_cli_rejects_removed_content_limit(
+    monkeypatch, capsys, max_text_tokens
+):
+    from benchmark.skill_ret_bench import run_seeding
+
+    monkeypatch.setattr(
+        "sys.argv", ["run_seeding", "--max-text-tokens", max_text_tokens]
+    )
+    with pytest.raises(SystemExit) as exc:
+        run_seeding._parse_args()
+
+    assert exc.value.code == 2
+    error = capsys.readouterr().err
+    assert "--max-text-tokens is no longer supported" in error
+    assert "VECTOR_EMBEDDING_MAX_TOKENS" in error
+    assert "--clear-existing" in error
 
 
 def _write_corpus(tmp_path):

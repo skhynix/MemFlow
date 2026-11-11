@@ -18,7 +18,6 @@ Public surface mirrors the skill_ret_bench harness layout:
 from __future__ import annotations
 
 from .adapter import (
-    SKILL_REASON_CONTENT_MAX_CHARS,
     SKILL_REASON_QUERY_INSTRUCTION,
     MemFlowSkillReasonAdapter,
     RetrievedSkill,
@@ -41,7 +40,6 @@ from .evaluation import (
 )
 
 __all__ = [
-    "SKILL_REASON_CONTENT_MAX_CHARS",
     "SKILL_REASON_QUERY_INSTRUCTION",
     "MemFlowSkillReasonAdapter",
     "RetrievedSkill",
