@@ -50,7 +50,7 @@ class SkillContextRequest:
     adapter: str
     session_id: str
     transcript_path: str
-    user_id: str
+    user_id: str | None
     project_scope: str
 
 
