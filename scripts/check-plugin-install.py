@@ -2,7 +2,7 @@
 # Copyright 2026 SK hynix Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Release smoke: concurrent cold hook/MCP startup, then uv-free warm MCP."""
+"""Release smoke: independent cold and uv-free warm plugin installations."""
 
 import argparse
 import json
@@ -33,7 +33,9 @@ def rpc(process, message, timeout=10):
     raise RuntimeError("MCP response timed out")
 
 
-def check(root: Path, *, cold_delay: int, system_certs: bool = False) -> dict:
+def check(
+    root: Path, *, plugin: str, cold_delay: int, system_certs: bool = False
+) -> dict:
     uv = shutil.which("uv")
     if uv is None:
         raise RuntimeError("uv 0.12.24 is required")
@@ -41,18 +43,19 @@ def check(root: Path, *, cold_delay: int, system_certs: bool = False) -> dict:
         base = Path(temporary)
         source = base / "cache 'quotes' $(literal) ;"
         source.mkdir()
-        for name in ("memflow", "scripts"):
-            shutil.copytree(
-                root / name, source / name, ignore=shutil.ignore_patterns("__pycache__")
-            )
-        for name in (
-            "pyproject.toml",
-            "uv.lock",
-            "README.md",
-            "LICENSE",
-            "plugin-runtime-id.txt",
-        ):
-            shutil.copy2(root / name, source / name)
+        tracked = subprocess.check_output(
+            ["git", "-C", str(root), "ls-files", "-z"], text=True
+        ).split("\0")
+        for name in filter(None, tracked):
+            path = root / name
+            if path.is_file():
+                target = source / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(path, target)
+        market = json.loads((source / ".claude-plugin/marketplace.json").read_text())
+        entry = next(item for item in market["plugins"] if item["name"] == plugin)
+        assert entry["source"] == "./"
+        profile = "remote" if plugin == "memflow" else "local"
         binaries = base / "bin"
         binaries.mkdir()
         for name in (
@@ -93,7 +96,7 @@ def check(root: Path, *, cold_delay: int, system_certs: bool = False) -> dict:
             "UV_NATIVE_TLS": "true",
         }
         launcher = ["/bin/sh", str(source / "scripts/plugin-runtime.sh")]
-        paths = ["--root", str(source), "--data", str(data)]
+        paths = ["--profile", profile, "--root", str(source), "--data", str(data)]
         try:
             # Start both entrypoints against empty data, as Claude does. Send
             # initialize while installation is in progress; no repair runs first.
@@ -117,9 +120,13 @@ def check(root: Path, *, cold_delay: int, system_certs: bool = False) -> dict:
                         wrapper.unlink()  # Warm MCP must not need uv.
                         env.pop("MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS")
                         env.pop("CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS")
-                    check_mcp(
-                        launcher, paths, project, env, timeout=610 if cold else 10
-                    )
+                    if profile == "local":
+                        check_mcp(
+                            launcher, paths, project, env, timeout=610 if cold else 10
+                        )
+                    else:
+                        assert startup.wait(timeout=610) == 0
+                        check_remote(launcher, paths, project, env)
                 assert startup.wait(timeout=610) == 0
             finally:
                 if startup.poll() is None:
@@ -198,6 +205,37 @@ def check_mcp(launcher, paths, project, env, *, timeout):
         process.wait(timeout=10)
 
 
+def check_remote(launcher, paths, project, env):
+    # No service configuration or local MCP process is needed for local controls.
+    completed = subprocess.run(
+        [*launcher, "catalog", *paths, "--catalog-mode", "status"],
+        cwd=project,
+        env=env,
+        text=True,
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    assert isinstance(json.loads(completed.stdout), dict)
+    completed = subprocess.run(
+        [*launcher, "hook", *paths],
+        cwd=project,
+        env=env,
+        text=True,
+        input=json.dumps(
+            {
+                "hook_event_name": "SessionStart",
+                "source": "clear",
+                "session_id": "install-check",
+            }
+        ),
+        capture_output=True,
+        timeout=10,
+        check=True,
+    )
+    assert json.loads(completed.stdout) == {}
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -205,14 +243,16 @@ if __name__ == "__main__":
     )
     parser.add_argument("--cold-delay", type=int, default=31)
     parser.add_argument("--system-certs", action="store_true")
-    args = parser.parse_args()
-    print(
-        json.dumps(
-            check(
-                args.root.resolve(),
-                cold_delay=args.cold_delay,
-                system_certs=args.system_certs,
-            ),
-            indent=2,
-        )
+    parser.add_argument(
+        "--plugin", choices=("memflow", "memflow-local", "all"), default="all"
     )
+    args = parser.parse_args()
+    profiles = ("memflow", "memflow-local") if args.plugin == "all" else (args.plugin,)
+    for profile in profiles:
+        record = check(
+            args.root.resolve(),
+            plugin=profile,
+            cold_delay=args.cold_delay,
+            system_certs=args.system_certs,
+        )
+        print(json.dumps({"plugin": profile, **record}, indent=2), flush=True)

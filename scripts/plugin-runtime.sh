@@ -8,31 +8,45 @@ mode=${1:-diagnose}
 [ "$#" -eq 0 ] || shift
 root=${CLAUDE_PLUGIN_ROOT:-}
 data=${CLAUDE_PLUGIN_DATA:-}
+profile=
 event=
+catalog_mode=status
+catalog_scope=
 prepare_runtime=false
 system_certs=${CLAUDE_PLUGIN_OPTION_INSTALL_SYSTEM_CERTS:-${MEMFLOW_PLUGIN_INSTALL_SYSTEM_CERTS:-false}}
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --prepare) prepare_runtime=true; shift ;;
-        --root|--data|--event|--system-certs)
+        --root|--data|--profile|--event|--system-certs|--catalog-mode|--scope)
             [ "$#" -ge 2 ] || exit 2
             case "$1" in
                 --root) root=$2 ;;
                 --data) data=$2 ;;
+                --profile) profile=$2 ;;
                 --event) event=$2 ;;
                 --system-certs) system_certs=$2 ;;
+                --catalog-mode) catalog_mode=$2 ;;
+                --scope) catalog_scope=$2 ;;
             esac
             shift 2 ;;
         *) printf '%s\n' 'Unsupported runtime argument.' >&2; exit 2 ;;
     esac
 done
-case "$mode" in ensure|diagnose|hook|mcp) ;; *) exit 2 ;; esac
+case "$profile" in
+    remote) namespace=memflow ;;
+    local) namespace=memflow-local ;;
+    *) printf '%s\n' 'An explicit remote or local profile is required.' >&2; exit 2 ;;
+esac
+case "$mode" in ensure|diagnose|hook|mcp|catalog) ;; *) exit 2 ;; esac
 [ "$prepare_runtime" = false ] || [ "$mode" = mcp ] || exit 2
 case "$root" in /*) ;; *) printf '%s\n' 'An absolute plugin root is required.' >&2; exit 2 ;; esac
 case "$data" in /*) ;; *) printf '%s\n' 'An absolute plugin data path is required.' >&2; exit 2 ;; esac
 MEMFLOW_PLUGIN_INITIAL_CWD=$(pwd -P)
 export MEMFLOW_PLUGIN_INITIAL_CWD
 root=$(CDPATH= cd -- "$root" && pwd -P)
+CLAUDE_PLUGIN_ROOT=$root
+CLAUDE_PLUGIN_DATA=$data
+export CLAUDE_PLUGIN_ROOT CLAUDE_PLUGIN_DATA
 identity=$(cat "$root/plugin-runtime-id.txt")
 case "$identity" in ''|*[!0-9a-f]*) exit 2 ;; esac
 [ "${#identity}" -eq 64 ] || exit 2
@@ -68,7 +82,7 @@ prepare() {
     esac
     uv=$(command -v uv || true)
     if [ -z "$uv" ]; then
-        printf '%s\n' 'Install uv 0.12.24, then run /memflow:status --repair.' >&2
+        printf '%s\n' "Install uv 0.12.24, then run /$namespace:status --repair." >&2
         return 1
     fi
     version=$("$uv" --version 2>/dev/null || true)
@@ -126,31 +140,52 @@ case "$mode" in
         if ready; then
             printf '%s\n' 'Runtime ready. MCP connection and service health: unknown; use /mcp to reconnect if needed.'
         else
-            printf '%s\n' 'Runtime unavailable. If automatic preparation is still running, wait for it to finish. Use /memflow:status --repair after failed or interrupted setup; close sessions and reinstall for damaged or unknown lifecycle state.'
+            printf '%s\n' "Runtime unavailable. If automatic preparation is still running, wait for it to finish. Use /$namespace:status --repair after failed or interrupted setup; close sessions and reinstall for damaged or unknown lifecycle state."
         fi ;;
     ensure)
         prepare
         printf '%s\n' 'Runtime ready. If MCP is disconnected, reconnect MemFlow in /mcp; MCP connection is not yet confirmed.' ;;
     mcp)
+        [ "$profile" = local ] || exit 2
         if [ "$prepare_runtime" = true ]; then
             # Claude starts MCP and SessionStart independently. The install lock
             # serializes preparation; stdout must contain only MCP messages.
             prepare >&2
         elif ! ready; then
-            printf '%s\n' 'MemFlow runtime unavailable; startup or /memflow:status --repair prepares it. Reconnect in /mcp afterward.' >&2
+            printf '%s\n' "MemFlow runtime unavailable; startup or /$namespace:status --repair prepares it. Reconnect in /mcp afterward." >&2
             exit 1
         fi
         exec "$python" -I -m memflow.mcp_server ;;
+    catalog)
+        case "$catalog_mode" in status|minimize|disable|restore) ;; *) exit 2 ;; esac
+        case "$catalog_scope" in ''|repository|directory) ;; *) exit 2 ;; esac
+        if ! ready check-published; then
+            printf '%s\n' "Local helper unavailable; use /$namespace:status --repair." >&2
+            exit 1
+        fi
+        if [ -n "$catalog_scope" ]; then
+            exec "$python" -I -m memflow.remote_client catalog "$catalog_mode" --scope "$catalog_scope"
+        fi
+        exec "$python" -I -m memflow.remote_client catalog "$catalog_mode" ;;
     hook)
         if [ "$event" = startup ]; then
             if ! prepare >&2; then
-                printf '%s\n' 'MemFlow runtime preparation failed; use /memflow:status.' >&2
+                printf '%s\n' "MemFlow runtime preparation failed; use /$namespace:status." >&2
+                if [ "$profile" = remote ]; then
+                printf '%s\n' '{"systemMessage":"MemFlow local restoration is unavailable. Run the plugin status command and explicitly repair the runtime before reading skills."}'
+                fi
                 exit 0
             fi
-            printf '%s\n' 'MemFlow runtime ready; reconnect in /mcp if disconnected.' >&2
+            printf '%s\n' 'MemFlow runtime ready; inspect /mcp for connection status.' >&2
         elif ! ready check-published; then
-            printf '%s\n' 'MemFlow hook skipped: runtime unavailable; use /memflow:status.' >&2
+            printf '%s\n' "MemFlow hook skipped: runtime unavailable; use /$namespace:status." >&2
+            if [ "$profile" = remote ] && [ "$event" = restore ]; then
+                printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PostToolUse","updatedMCPToolOutput":[{"type":"text","text":"{\"status\":\"local_restore_failed\",\"message\":\"Local helper unavailable. Run /memflow:status --repair, then retry read_skill.\"}"}]}}'
+            fi
             exit 0
+        fi
+        if [ "$profile" = remote ]; then
+            exec "$python" -I -m memflow.remote_client hook
         fi
         exec "$python" -I -m memflow.claude_hook ;;
 esac

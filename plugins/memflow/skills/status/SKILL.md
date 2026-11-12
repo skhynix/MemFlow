@@ -9,13 +9,13 @@ user-invocable: true
 Always run the independent launcher diagnostic, even when MCP is unavailable.
 The installed plugin root is `${CLAUDE_PLUGIN_ROOT}` and its data directory is
 `${CLAUDE_PLUGIN_DATA}`. Pass these literal paths as separate, safely shell-quoted
-arguments to `sh <root>/scripts/plugin-runtime.sh diagnose --root <root> --data
+arguments to `sh <root>/scripts/plugin-runtime.sh diagnose --profile remote --root <root> --data
 <data>`. Bash tool calls do not inherit the plugin environment. Quote each entire
 path, escaping any embedded single quote; never evaluate path contents or append
 raw user arguments to shell text.
 
 Only an explicit `--repair` request permits calling the launcher with `ensure`
-instead of `diagnose`. The saved installation certificate option is
+instead of `diagnose`, retaining `--profile remote`. The saved installation certificate option is
 `${user_config.install_system_certs}`. An empty or unresolved placeholder means
 this optional field has no saved value; use its default `false`. Otherwise
 accept only the literal `true` or `false`. For repair, pass the selected value

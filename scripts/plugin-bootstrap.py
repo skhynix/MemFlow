@@ -97,7 +97,7 @@ def remaining(deadline: float) -> float:
     seconds = deadline - time.time()
     if seconds <= 0:
         raise RuntimeFailure(
-            "Runtime preparation timed out; retry /memflow:status --repair."
+            "Runtime preparation timed out; retry the plugin status command with --repair."
         )
     return seconds
 
@@ -130,12 +130,12 @@ def run_child(
             stdout, _ = process.communicate(timeout=remaining(deadline))
         except subprocess.TimeoutExpired:
             raise RuntimeFailure(
-                f"{stage} timed out; retry /memflow:status --repair."
+                f"{stage} timed out; retry the plugin status command with --repair."
             ) from None
         if process.returncode:
             raise RuntimeFailure(
                 f"{stage} failed (exit code {process.returncode}); "
-                "retry /memflow:status --repair."
+                "retry the plugin status command with --repair."
             )
         return stdout
     finally:
@@ -214,7 +214,9 @@ def check_ready(
     if record.get("runtime_id") != identity or record.get("platform") != platform_tag():
         raise RuntimeFailure("Runtime lifecycle is unknown. " + RECOVERY)
     if record["state"] != "published":
-        raise RuntimeFailure("Runtime is incomplete; run /memflow:status --repair.")
+        raise RuntimeFailure(
+            "Runtime is incomplete; run the plugin status command with --repair."
+        )
     try:
         actual = interpreter_record(
             root, directory, deadline, verify_imports=verify_imports
@@ -332,7 +334,7 @@ def main() -> int:
 
     def cancelled(signum, frame):
         raise RuntimeFailure(
-            "Runtime preparation cancelled; retry /memflow:status --repair."
+            "Runtime preparation cancelled; retry the plugin status command with --repair."
         )
 
     signal.signal(signal.SIGTERM, cancelled)
@@ -361,7 +363,7 @@ def main() -> int:
     except Exception as exc:
         print(
             f"Runtime preparation failed ({type(exc).__name__}); "
-            "inspect /memflow:status.",
+            "inspect the plugin status command.",
             file=sys.stderr,
         )
     return 1

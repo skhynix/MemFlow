@@ -6,7 +6,7 @@ disable-model-invocation: true
 user-invocable: true
 ---
 
-Use `mcp__plugin_memflow_memflow__sync_skill` with the requested exact ID or
+Use `mcp__plugin_memflow-local_memflow__sync_skill` with the requested exact ID or
 source path. Relative paths belong to the session project.
 Retain the stored user, source, and trust state. Sync updates an
 existing skill and never creates a collection or payload indexes. Report stale

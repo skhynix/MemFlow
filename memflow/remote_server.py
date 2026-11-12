@@ -243,7 +243,13 @@ def create_server(settings: RemoteSettings) -> FastMCP:
                 project_scope="",
             )
             candidates, _ = SkillContextSelector(config).select(manager, request)
-            catalog = CatalogRenderer(config).render(candidates, trace_id="").xml
+            catalog = (
+                CatalogRenderer(
+                    config, read_skill_tool="mcp__plugin_memflow_memflow__read_skill"
+                )
+                .render(candidates, trace_id="")
+                .xml
+            )
         if not catalog:
             return {}
         return {

@@ -127,6 +127,8 @@ class ExecutionFiles:
 def _pending_result(response: Any) -> dict[str, Any]:
     # Claude versions may forward structuredContent or a text content array.
     # Parse only known MCP envelopes, never arbitrary recursively nested data.
+    if isinstance(response, str):
+        response = json.loads(response)
     if isinstance(response, dict):
         if response.get("isError"):
             raise ValueError("Remote read failed")

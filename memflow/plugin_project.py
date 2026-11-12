@@ -10,7 +10,7 @@ from collections.abc import Mapping
 from pathlib import Path
 
 DEFAULT_CONFIG_PATH = ".memflow/claude-hook.json"
-READ_SKILL_TOOL_NAME = "mcp__plugin_memflow_memflow__read_skill"
+READ_SKILL_TOOL_NAME = "mcp__plugin_memflow-local_memflow__read_skill"
 
 
 def session_project(

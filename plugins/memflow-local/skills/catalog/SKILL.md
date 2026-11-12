@@ -6,7 +6,7 @@ disable-model-invocation: true
 user-invocable: true
 ---
 
-With no mode, call `mcp__plugin_memflow_memflow__catalog_status` only. Mutation
+With no mode, call `mcp__plugin_memflow-local_memflow__catalog_status` only. Mutation
 requires an explicitly requested mode and scope. Use `catalog_apply` for minimize
 or disable, and `catalog_restore` for restore, on the same MemFlow MCP server.
 Repository scope affects the main checkout and linked worktrees; directory scope

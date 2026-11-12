@@ -240,13 +240,14 @@ def test_cleanup_has_an_independent_short_lock_budget(tmp_path, remote, monkeypa
     assert not Path(restored["skill_root"]).exists()
 
 
-@pytest.mark.parametrize("shape", ["structured", "content", "direct"])
+@pytest.mark.parametrize("shape", ["structured", "content", "direct", "text"])
 def test_known_mcp_envelopes(tmp_path, remote, shape):
     payload, _, pending = remote
     payload["tool_response"] = {
         "structured": {"structuredContent": pending},
         "content": {"content": payload["tool_response"]},
         "direct": pending,
+        "text": json.dumps(pending),
     }[shape]
     assert "skill_root" in result(client.run_hook(payload, tmp_path, OWNER))
 

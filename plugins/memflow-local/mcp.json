@@ -5,6 +5,8 @@
       "args": [
         "${CLAUDE_PLUGIN_ROOT}/scripts/plugin-runtime.sh",
         "mcp",
+        "--profile",
+        "local",
         "--prepare",
         "--root",
         "${CLAUDE_PLUGIN_ROOT}",
