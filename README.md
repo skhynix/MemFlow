@@ -7,7 +7,44 @@ read restores the latest file set into a new local directory, while returning
 only the Markdown and small metadata fields. Stored skills retain their trust
 state.
 
-## Install the Claude Code plugin
+## Use a central MemFlow service
+
+Choose one plugin: `memflow` connects directly to a central HTTP MCP service;
+`memflow-local` runs stdio MCP and retains local registration and sync. Enable
+only one at a time. Existing installations are not migrated automatically.
+
+Remote users need only the service base URL and uv 0.12.24. With Claude Code
+2.1.220 or later, enter:
+
+```text
+/plugin marketplace add skhynix/MemFlow
+/plugin install memflow@memflow-plugins
+/plugin configure
+```
+
+Select `memflow` and set `service_url`, without a trailing slash. The service
+owns Qdrant, embedding configuration and retrieval policy. Startup prepares the
+local helper; each selected skill is downloaded and restored by a local hook.
+`/memflow:status` distinguishes helper readiness from service connectivity.
+`/memflow:list` lists shared metadata; explicit `/memflow:catalog` operations run
+locally even when MCP is disconnected. Remote registration and sync are deferred.
+
+Restored files survive clear and compaction, belong to the Claude execution,
+and are cleaned up on normal exit. Resume explains that old paths have expired
+and asks for selective rereads. Supporting files remain undisclosed until the
+agent reads them; restoration never executes scripts.
+
+See [central deployment, remote setup and validation](docs/remote-mcp.md) for
+service configuration, lifetimes, diagnostics and test boundaries. The sections
+below describe `memflow-local` unless stated otherwise.
+
+Both plugins use the repository root and share one copy of the Python source,
+dependency lock and runtime scripts. Their marketplace entries select separate
+configuration, hooks and management skills. See [plugin development and
+validation](docs/remote-mcp.md#install-one-plugin) for the local marketplace
+workflow and installed-cache checks.
+
+## Install the local Claude Code plugin
 
 Install [uv 0.12.24](https://docs.astral.sh/uv/getting-started/installation/) and
 use Claude Code 2.1.220 or later. You need an existing Qdrant service and an
@@ -19,7 +56,7 @@ Enter these commands in the Claude Code prompt:
 
 ```text
 /plugin marketplace add skhynix/MemFlow
-/plugin install memflow@memflow-plugins
+/plugin install memflow-local@memflow-plugins
 ```
 
 Select **user scope** and complete Claude's plugin configuration form. Connection
@@ -40,14 +77,14 @@ settings are shared across your projects.
 URLs cannot embed credentials or query strings. Use `/plugin configure` to select
 MemFlow and edit these settings. Credentials stay in Claude-managed configuration
 and process memory. The plugin does not read `.env` or inherit SDK connection,
-hybrid, or reranker tuning variables. No `/memflow:setup` command is required.
+hybrid, or reranker tuning variables. No `/memflow-local:setup` command is required.
 
 Start a fresh Claude session after installation. Both the startup hook and MCP
 launcher ensure the runtime is ready before using it, with an installation lock
 and a 600-second preparation deadline. MCP connects automatically when preparation
 and server initialization finish within Claude's startup window (30 seconds by
 default). A longer first download can exceed that window while the startup hook
-continues preparation. Once `/memflow:status` reports `Runtime ready`, reconnect
+continues preparation. Once `/memflow-local:status` reports `Runtime ready`, reconnect
 MemFlow in `/mcp`. Claude can cache a failed connection across restarts, so restarting
 alone may not reconnect it. **Runtime ready and MCP connected are separate states.**
 
@@ -56,7 +93,7 @@ operating system, enable **Use system certificates during installation** in
 MemFlow's `/plugin configure` form. Then start a fresh session with the ordinary
 `claude` command. The saved choice covers Python downloads and dependency
 installation during first setup, updates that need a new runtime, and explicit
-`/memflow:status --repair`. A prepared runtime needs no download settings.
+`/memflow-local:status --repair`. A prepared runtime needs no download settings.
 
 The option defaults to off, retaining uv's bundled certificate roots. When on,
 certificate verification remains enabled and uses the operating system's trust
@@ -105,10 +142,10 @@ Enter these commands in Claude's prompt, with paths relative to your session's
 project directory:
 
 ```text
-/memflow:status
-/memflow:add ./skills/review --trust-state trusted
-/memflow:list
-/memflow:sync ./skills/review
+/memflow-local:status
+/memflow-local:add ./skills/review --trust-state trusted
+/memflow-local:list
+/memflow-local:sync ./skills/review
 ```
 
 `add` accepts a skill directory or a `SKILL.md` file. It preserves the library's
@@ -139,8 +176,8 @@ the plugin through `/plugin` stops its integrations; Qdrant records remain.
 ## Diagnose and repair
 
 ```text
-/memflow:status
-/memflow:status --repair
+/memflow-local:status
+/memflow-local:status --repair
 ```
 
 Plain status is read-only. It runs an independent shell diagnostic even before
@@ -212,7 +249,7 @@ Retrieval and state failures leave Claude usable with a sanitized diagnostic.
 After compaction, MemFlow resets activation state and asks Claude to reread
 previously successful exact IDs. The reminder prioritizes recent reads within
 8,000 UTF-16 units and explains instruction versus untrusted-data handling. Only
-recognized successful calls to `mcp__plugin_memflow_memflow__read_skill` update
+recognized successful calls to `mcp__plugin_memflow-local_memflow__read_skill` update
 read history. Failed or malformed calls do not count as successful reads; a
 failed read invalidates that ID's current disclosure without deleting historical
 successful-read metadata.
@@ -229,10 +266,10 @@ Catalog status is read-only by default. Mutations require an explicit mode and
 scope:
 
 ```text
-/memflow:catalog
-/memflow:catalog minimize --scope repository
-/memflow:catalog disable --scope repository
-/memflow:catalog restore --scope repository
+/memflow-local:catalog
+/memflow-local:catalog minimize --scope repository
+/memflow-local:catalog disable --scope repository
+/memflow-local:catalog restore --scope repository
 ```
 
 For a non-Git project use `--scope directory`. In Git repositories, local settings
@@ -428,7 +465,7 @@ The defaults are **10 MiB of original bytes and 1,000 regular files**, including
 Set Python environment variables `MEMFLOW_SKILL_MAX_BYTES` and
 `MEMFLOW_SKILL_MAX_FILES`, or pass `BundleLimits(max_bytes=..., max_files=...)`
 to `load_skill(..., limits=...)` or `MemFlow(..., bundle_limits=...)`.
-In Claude's `/plugin configure memflow`, use `skill_max_bytes` and
+In Claude's `/plugin configure memflow-local`, use `skill_max_bytes` and
 `skill_max_files`. Values must be positive integers.
 Directory count and depth have no separate budget. These file limits therefore
 do not bound traversal work for trees containing many empty directories.
@@ -475,7 +512,8 @@ cd /path/from/skill_root
 
 The agent and host decide whether to execute anything. MemFlow neither executes
 commands nor changes the process working directory. Save outputs to the project
-if they must outlive the download. This path contract targets local stdio MCP.
+if they must outlive the download. These are the stdio result fields and the final remote hook result fields.
+The raw remote MCP read is explicitly pending until local restoration succeeds.
 
 Every call fetches and validates the full latest set and creates a new directory,
 even for an unchanged skill. Earlier directories remain unchanged by sync and
