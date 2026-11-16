@@ -29,6 +29,7 @@ from memflow.claude_session_state import (
     StateOperationResult,
     resolve_state_dir,
 )
+from memflow.debug_log import Observer, rendered_metadata
 from memflow.plugin_project import (
     DEFAULT_CONFIG_PATH,
     READ_SKILL_TOOL_NAME,
@@ -106,6 +107,9 @@ class HookInput:
     tool_name: str = ""
     tool_input: Any = None
     tool_response: Any = None
+    prompt_id: str | None = None
+    agent_id: str | None = None
+    tool_use_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -344,6 +348,9 @@ def parse_hook_input(stdin_text: str) -> HookInput:
         ),
         tool_input=payload.get("tool_input"),
         tool_response=payload.get("tool_response"),
+        prompt_id=payload.get("prompt_id"),
+        agent_id=payload.get("agent_id"),
+        tool_use_id=payload.get("tool_use_id"),
     )
 
 
@@ -807,12 +814,13 @@ def retrieval_timeout(timeout_ms: int):
             )
 
 
-def run_hook(
+def _run_hook(
     stdin_text: str,
     *,
     config_path: str | Path | None = DEFAULT_CONFIG_PATH,
     manager_factory: ManagerFactory | None = None,
     project_root: Path | None = None,
+    observation: dict | None = None,
 ) -> str:
     """Run the Claude hook and return stdout content."""
     started = time.perf_counter()
@@ -826,11 +834,15 @@ def run_hook(
         if project_root is not None and config_path is not None:
             config_path = project_root / Path(config_path).expanduser()
         config = load_hook_config(config_path)
+        if observation is not None:
+            observation["format"] = config["_memflow_rendering"]["format"]
         if project_root is not None:
             from memflow.plugin_catalog import native_catalog_mode
 
             for section in ("memflow", "claude", "logging"):
                 if not isinstance(config[section], dict):
+                    if observation is not None:
+                        observation["failure_reason"] = "retrieval_failed"
                     print(
                         f"MemFlow hook skipped: '{section}' must be a JSON object in "
                         f"{config_path}. Correct that field before retrying.",
@@ -860,6 +872,8 @@ def run_hook(
                 "MemFlow hook configuration is unavailable; inspect /memflow-local:status.",
                 file=sys.stderr,
             )
+        if observation is not None:
+            observation["failure_reason"] = "retrieval_failed"
         return ""
     catalog_mode = config.get("_memflow_catalog_mode", {})
     if not isinstance(catalog_mode, dict):
@@ -1050,6 +1064,8 @@ def run_hook(
                 dedupe_saved_chars=0,
             )
             if not audit_logger.write_or_fail(record):
+                if observation is not None:
+                    observation["failure_reason"] = "audit_write_failed"
                 return ""
             return ""
 
@@ -1123,6 +1139,8 @@ def run_hook(
             dedupe_saved_chars=dedupe_saved_chars,
         )
         if not audit_logger.write_or_fail(record):
+            if observation is not None:
+                observation["failure_reason"] = "audit_write_failed"
             return ""
         state_record_result = _record_session_activations(
             dedupe_plan,
@@ -1153,8 +1171,12 @@ def run_hook(
                 "lifecycle_tracking": "session_events",
             }
             audit_logger.write_or_fail(state_record_failure)
+        if observation is not None:
+            observation["skills"] = dedupe_plan.output_skills
         return planned_stdout
     except Exception as exc:
+        if observation is not None:
+            observation["failure_reason"] = "retrieval_failed"
         if project_root is not None:
             print(
                 "MemFlow hook failed; inspect /memflow-local:status.", file=sys.stderr
@@ -1190,6 +1212,54 @@ def run_hook(
         return ""
 
 
+def run_hook(
+    stdin_text: str,
+    *,
+    config_path: str | Path | None = DEFAULT_CONFIG_PATH,
+    manager_factory: ManagerFactory | None = None,
+    project_root: Path | None = None,
+) -> str:
+    """Observe only prompts and the final output, independently of ordinary audits."""
+    try:
+        payload = json.loads(stdin_text)
+        if not isinstance(payload, dict):
+            payload = {}
+    except ValueError:
+        payload = {}
+    observer = Observer(payload, "memflow-local")
+    event = payload.get("hook_event_name")
+    if event == "PreToolUse":
+        observer.read()
+        return ""
+    if event == "UserPromptSubmit":
+        observer.prompt()
+    observation = {"format": DEFAULT_RENDERING_FORMAT, "skills": ()}
+    output = _run_hook(
+        stdin_text,
+        config_path=config_path,
+        manager_factory=manager_factory,
+        project_root=project_root,
+        observation=observation,
+    )
+    if observer.active and event == "UserPromptSubmit":
+        if observation.get("failure_reason"):
+            observer.unavailable(reason=observation["failure_reason"])
+        elif observation["format"] != DEFAULT_RENDERING_FORMAT:
+            observer.unavailable(observation["format"])
+        else:
+            text = (
+                json.loads(output)["hookSpecificOutput"]["additionalContext"]
+                if output
+                else ""
+            )
+            try:
+                metadata = rendered_metadata(observation["skills"]) if text else []
+            except Exception:
+                metadata = None
+            observer.catalog(text, metadata)
+    return output
+
+
 def _default_config_text() -> str:
     return json.dumps(DEFAULT_CONFIG, indent=2, sort_keys=True) + "\n"
 
@@ -1220,6 +1290,13 @@ def main(
 
     input_stream = stdin or sys.stdin
     stdin_text = input_stream.read()
+    try:
+        payload = json.loads(stdin_text)
+        if isinstance(payload, dict) and payload.get("hook_event_name") == "PreToolUse":
+            Observer(payload, "memflow-local").read()
+            return 0
+    except ValueError:
+        pass
     try:
         project = session_project(parse_hook_input(stdin_text).cwd)
     except Exception:

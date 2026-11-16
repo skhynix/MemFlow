@@ -143,3 +143,199 @@ def test_write_error_and_missing_session_are_safe(logs, monkeypatch, capsys):
 def test_relative_xdg_falls_back(monkeypatch):
     monkeypatch.setenv("XDG_STATE_HOME", "relative")
     assert debug.log_root() == Path.home() / ".local/state/memflow/debug"
+
+
+def test_local_observes_post_dedupe_output_and_preserves_prompt_ids(logs, tmp_path):
+    from memflow.claude_hook import run_hook
+    from tests.test_claude_hook import (
+        _catalog_config_path,
+        _hook_input,
+        _manager_with_skill,
+    )
+
+    manager = _manager_with_skill(tmp_path)
+    config = _catalog_config_path(
+        tmp_path,
+        claude={
+            "session_dedupe": {
+                "rollout": "enforce",
+                "state_dir": str(tmp_path / "sessions"),
+            }
+        },
+    )
+    for prompt_id in ("first", "second"):
+        output = run_hook(
+            _hook_input("same\ntext", prompt_id=prompt_id),
+            config_path=config,
+            manager_factory=lambda _: manager,
+        )
+        if prompt_id == "first":
+            assert (
+                read(logs)[-1]["text"]
+                == json.loads(output)["hookSpecificOutput"]["additionalContext"]
+            )
+            assert read(logs)[-1]["skills"][0]["score"] == 0.8
+        else:
+            assert output == ""
+            assert read(logs)[-1]["text"] == ""
+            assert read(logs)[-1]["skills"] == []
+    assert [r["prompt_id"] for r in read(logs) if r["event"] == "prompt"] == [
+        "first",
+        "second",
+    ]
+
+
+def test_body_rendering_never_logs_body(logs, tmp_path):
+    from memflow.claude_hook import run_hook
+    from tests.test_claude_hook import _config_path, _hook_input, _manager_with_skill
+
+    manager = _manager_with_skill(tmp_path, body="# PRIVATE_BODY")
+    output = run_hook(
+        _hook_input("task"),
+        config_path=_config_path(tmp_path),
+        manager_factory=lambda _: manager,
+    )
+    assert "PRIVATE_BODY" in output
+    rows = read(logs)
+    assert rows[-1]["event"] == "catalog_unavailable"
+    assert rows[-1]["reason"] == "non_catalog_rendering"
+    assert "PRIVATE_BODY" not in json.dumps(rows)
+    assert "skills" not in rows[-1] and "text" not in rows[-1]
+
+
+@pytest.mark.parametrize("plugin", ["memflow", "memflow-local"])
+def test_read_observer_precedes_backend_and_lifecycle(
+    logs, tmp_path, plugin, monkeypatch
+):
+    from memflow import claude_hook, remote_client
+
+    payload = {
+        "session_id": "s",
+        "prompt_id": "p",
+        "agent_id": "agent",
+        "hook_event_name": "PreToolUse",
+        "tool_name": f"mcp__plugin_{plugin}_memflow__read_skill",
+        "tool_input": {"skill_id": "a"},
+        "tool_use_id": "call",
+        "tool_response": "PRIVATE_RESPONSE",
+    }
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("ordinary hook dispatch")
+
+    monkeypatch.setattr(claude_hook, "load_hook_config", forbidden)
+    monkeypatch.setattr(remote_client, "ClaudeSessionStateStore", forbidden)
+    if plugin == "memflow":
+        assert remote_client.run_hook(payload, tmp_path) == {}
+    else:
+        assert claude_hook.run_hook(json.dumps(payload)) == ""
+    row = read(logs)[0]
+    assert row["event"] == "read_skill_called"
+    assert row["agent_id"] == "agent" and row["tool_use_id"] == "call"
+    assert "PRIVATE_RESPONSE" not in json.dumps(row)
+
+
+def test_log_failure_does_not_hide_local_catalog(logs, tmp_path, monkeypatch):
+    from memflow.claude_hook import run_hook
+    from tests.test_claude_hook import (
+        _catalog_config_path,
+        _hook_input,
+        _manager_with_skill,
+    )
+
+    manager = _manager_with_skill(tmp_path)
+    monkeypatch.setattr(debug, "append", lambda _: (_ for _ in ()).throw(OSError()))
+    assert "retrieved_skills" in run_hook(
+        _hook_input("task"),
+        config_path=_catalog_config_path(tmp_path),
+        manager_factory=lambda _: manager,
+    )
+
+
+@pytest.mark.parametrize("failure", ["factory", "search", "timeout", "config", "empty"])
+def test_local_failures_are_distinct_from_empty_output(
+    logs, tmp_path, monkeypatch, failure
+):
+    from memflow import claude_hook
+    from tests.test_claude_hook import (
+        _catalog_config_path,
+        _hook_input,
+        _manager_with_skill,
+    )
+
+    manager = _manager_with_skill(tmp_path)
+    config = _catalog_config_path(tmp_path)
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("PRIVATE_BACKEND_DETAILS")
+
+    def factory(_):
+        return manager
+
+    if failure == "factory":
+        factory = fail
+    elif failure == "search":
+        monkeypatch.setattr(manager, "search_skills", fail)
+    elif failure == "timeout":
+
+        def timeout(*args, **kwargs):
+            raise claude_hook.RetrievalTimeoutError("PRIVATE_BACKEND_DETAILS")
+
+        monkeypatch.setattr(manager, "search_skills", timeout)
+    elif failure == "config":
+        monkeypatch.setattr(claude_hook, "load_hook_config", fail)
+    else:
+        manager.store.search_results = []
+    assert (
+        claude_hook.run_hook(
+            _hook_input("task"), config_path=config, manager_factory=factory
+        )
+        == ""
+    )
+    rows = read(logs)
+    assert rows[0]["event"] == "prompt"
+    if failure == "empty":
+        assert rows[-1]["event"] == "catalog" and rows[-1]["text"] == ""
+    else:
+        assert rows[-1]["event"] == "catalog_unavailable"
+        assert rows[-1]["reason"] == "retrieval_failed"
+        assert "text" not in rows[-1] and "skills" not in rows[-1]
+    assert "PRIVATE_BACKEND_DETAILS" not in json.dumps(rows)
+
+
+@pytest.mark.parametrize("prompt", ["task", ""])
+@pytest.mark.parametrize("enabled", [True, False])
+def test_local_audit_write_failure_is_distinct_from_retrieval(
+    logs, tmp_path, monkeypatch, prompt, enabled
+):
+    from memflow.claude_hook import run_hook
+    from tests.test_claude_hook import (
+        _catalog_config_path,
+        _hook_input,
+        _manager_with_skill,
+    )
+
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_DEBUG", str(enabled).lower())
+    manager = _manager_with_skill(tmp_path)
+    audit_path = tmp_path / "private-audit.jsonl"
+    audit_path.mkdir()
+    config = _catalog_config_path(
+        tmp_path,
+        retrieval={"include_cwd_in_query": False},
+        logging={"path": str(audit_path)},
+    )
+    assert (
+        run_hook(
+            _hook_input(prompt), config_path=config, manager_factory=lambda _: manager
+        )
+        == ""
+    )
+    assert len(manager.store.search_calls) == int(bool(prompt))
+    rows = read(logs)
+    if not enabled:
+        assert not rows and not logs.exists()
+        return
+    assert [row["event"] for row in rows] == ["prompt", "catalog_unavailable"]
+    assert rows[-1]["reason"] == "audit_write_failed"
+    assert "text" not in rows[-1] and "skills" not in rows[-1]
+    assert str(audit_path) not in json.dumps(rows)

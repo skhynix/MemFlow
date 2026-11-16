@@ -23,6 +23,7 @@ from mcp.types import ToolAnnotations
 from starlette.responses import JSONResponse
 
 from memflow.bundles import validate_bundle
+from memflow.debug_log import rendered_metadata
 from memflow.plugin_config import ConfigurationError, PluginSettings
 from memflow.plugin_services import (
     configure_plugin_logging,
@@ -227,11 +228,11 @@ def create_server(settings: RemoteSettings) -> FastMCP:
                 "message": "Local files are not ready. The MemFlow hook must restore this skill.",
             }
 
-    def retrieve(prompt: str, cwd: str) -> dict[str, Any]:
+    def retrieve(prompt: str, cwd: str, include_scores: bool) -> dict[str, Any]:
         config = settings.catalog_config()
         with manager_scope() as manager:
             if manager is None:
-                return {}
+                return {"hook_output": {}, **({"skills": []} if include_scores else {})}
             request = SkillContextRequest(
                 prompt=prompt,
                 cwd=cwd,
@@ -243,31 +244,32 @@ def create_server(settings: RemoteSettings) -> FastMCP:
                 project_scope="",
             )
             candidates, _ = SkillContextSelector(config).select(manager, request)
-            catalog = (
-                CatalogRenderer(
-                    config, read_skill_tool="mcp__plugin_memflow_memflow__read_skill"
-                )
-                .render(candidates, trace_id="")
-                .xml
-            )
-        if not catalog:
-            return {}
-        return {
-            "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
-                "additionalContext": catalog,
+            rendered = CatalogRenderer(
+                config, read_skill_tool="mcp__plugin_memflow_memflow__read_skill"
+            ).render(candidates, trace_id="")
+        hook_output = {}
+        if rendered.xml:
+            hook_output = {
+                "hookSpecificOutput": {
+                    "hookEventName": "UserPromptSubmit",
+                    "additionalContext": rendered.xml,
+                }
             }
-        }
+        result = {"hook_output": hook_output}
+        if include_scores:
+            result["skills"] = rendered_metadata(rendered.skills)
+        return result
 
     @server.tool(annotations=readonly, structured_output=False)
     async def retrieve_context(prompt: str, cwd: str = "") -> str:
         """Render a compact catalog; client cwd is query text, never a local path."""
         try:
             result = await _bounded(
-                partial(retrieve, prompt, cwd),
+                partial(retrieve, prompt, cwd, False),
                 settings.retrieval_timeout_seconds,
                 slots,
             )
+            result = result["hook_output"]
         except Exception:
             result = {}
         # Claude's native MCP hook reads hook JSON from text content.
