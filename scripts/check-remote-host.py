@@ -324,6 +324,23 @@ def serve(port):
 
         return StreamingResponse(events(), media_type="text/event-stream")
 
+    original_retrieve = mcp._tool_manager._tools["retrieve_context"].fn
+
+    async def observed_retrieve(
+        prompt: str, cwd: str = "", include_scores: bool = False
+    ):
+        observation = {"prompt": prompt, "include_scores": include_scores}
+        try:
+            result = await original_retrieve(prompt, cwd, include_scores)
+            observation["response"] = json.loads(result)
+            return result
+        except Exception:
+            observation["error"] = "retrieval_failed"
+            raise
+        finally:
+            log("retrieval-responses.jsonl", observation)
+
+    mcp._tool_manager._tools["retrieve_context"].fn = observed_retrieve
     mcp.run(transport="streamable-http")
 
 
@@ -348,13 +365,38 @@ def hook():
         time.sleep(31)
     # The host expands the original product command before invoking this observer.
     command = sys.argv[2:]
-    assert command[command.index("--profile") + 1] == "remote"
-    assert (
-        os.environ["CLAUDE_PLUGIN_OPTION_SERVICE_URL"]
-        == os.environ["ANTHROPIC_BASE_URL"]
-    )
+    local = case == "local" or case.startswith("local_")
+    assert command[command.index("--profile") + 1] == ("local" if local else "remote")
+    if local:
+        assert os.environ["CLAUDE_PLUGIN_OPTION_QDRANT_URL"] == "http://127.0.0.1:1"
+    else:
+        assert (
+            os.environ["CLAUDE_PLUGIN_OPTION_SERVICE_URL"]
+            == os.environ["ANTHROPIC_BASE_URL"]
+        )
     if event == "PostToolUse" and case == "helper_unavailable":
         command += ["--data", str(client / "unavailable-data")]
+    if case == "retrieval_unavailable" and event == "UserPromptSubmit":
+        command += ["--data", str(client / "unavailable-data")]
+    if (
+        case.startswith("local_")
+        and event == "UserPromptSubmit"
+        and case != "local_unavailable"
+    ):
+        # Replace only the backend factory; run packaged hook code with the
+        # interpreter prepared by the unmodified SessionStart launcher.
+        plugin_root = Path(os.environ["CLAUDE_PLUGIN_ROOT"])
+        identity = (plugin_root / "plugin-runtime-id.txt").read_text().strip()
+        interpreter = next((data / "runtimes" / identity).glob("*/venv/bin/python"))
+        command = [
+            str(interpreter),
+            str(Path(__file__)),
+            "--local-hook",
+            str(plugin_root),
+        ]
+    if local and case == "local_unavailable" and event == "UserPromptSubmit":
+        command += ["--data", str(client / "unavailable-data")]
+    started = time.monotonic()
     completed = subprocess.run(
         command,
         input=json.dumps(payload),
@@ -373,11 +415,12 @@ def hook():
             "time": time.time(),
             "result": output,
             "returncode": completed.returncode,
+            "seconds": time.monotonic() - started,
             "stderr": completed.stderr,
             "pid": os.environ.get("CLAUDE_PID"),
         },
     )
-    if event == "PostToolUse":
+    if event == "PostToolUse" and not local:
         restored = next(
             (o for o in decode_objects(output) if o.get("skill_root")), None
         )
@@ -433,10 +476,16 @@ def environment(port, case):
     config.mkdir(exist_ok=True)
     settings_path = config / "settings.json"
     settings = json.loads(settings_path.read_text()) if settings_path.exists() else {}
+    local = case == "local" or case.startswith("local_")
     settings["enabledPlugins"] = {
-        "memflow@memflow-plugins": case != "local",
-        "memflow-local@memflow-plugins": case == "local",
+        "memflow@memflow-plugins": not local,
+        "memflow-local@memflow-plugins": local,
     }
+    if "pluginConfigs" in settings:
+        name = "memflow-local" if local else "memflow"
+        settings["pluginConfigs"][name + "@memflow-plugins"]["options"]["debug"] = (
+            case not in {"warm", "local_off"}
+        )
     settings_path.write_text(json.dumps(settings))
     env = dict(os.environ)
     env.update(
@@ -449,6 +498,7 @@ def environment(port, case):
             "ENABLE_TOOL_SEARCH": "false",
             "PROBE_CASE": case,
             "PYTHONDONTWRITEBYTECODE": "1",
+            "XDG_STATE_HOME": str(ROOT / "debug-state"),
             "GIT_CONFIG_COUNT": "1",
             "GIT_CONFIG_KEY_0": f"url.{(ROOT / 'origin').as_uri()}.insteadOf",
             "GIT_CONFIG_VALUE_0": "https://memflow-fixture.invalid/repository.git",
@@ -470,7 +520,11 @@ def run_case(port, case, resume=None):
         "--allowedTools",
         "Read",
         "Bash",
-        "mcp__plugin_memflow_memflow__read_skill",
+        (
+            "mcp__plugin_memflow-local_memflow__read_skill"
+            if case.startswith("local_")
+            else "mcp__plugin_memflow_memflow__read_skill"
+        ),
         "--permission-mode",
         "dontAsk",
         "--model",
@@ -622,6 +676,7 @@ def verify():
         "marketplace_source": "git",
         "saved_remote_and_local_configuration_verified": True,
         "profile_skills_and_private_runtimes_verified": True,
+        "debug": json.loads((ROOT / "debug-verification.json").read_text()),
     }
     (ROOT / "verification.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2), flush=True)
@@ -861,13 +916,18 @@ def check_marketplace_installation(port):
         shlex.quote(str(PYTHON)) + " " + shlex.quote(str(Path(__file__))) + " --hook "
     )
     for plugin in market["plugins"]:
-        if plugin["name"] == "memflow":
-            for groups in plugin["hooks"].values():
-                for group in groups:
-                    for hook in group["hooks"]:
-                        if hook["type"] == "command":
-                            hook["command"] = observer + hook["command"]
+        for groups in plugin["hooks"].values():
+            for group in groups:
+                for hook in group["hooks"]:
+                    if hook["type"] == "command":
+                        hook["command"] = observer + hook["command"]
     path.write_text(json.dumps(market, indent=2) + "\n")
+    mcp_path = origin / "plugins/memflow-local/mcp.json"
+    mcp = json.loads(mcp_path.read_text())
+    server = mcp["mcpServers"]["memflow"]
+    server["args"] = [str(Path(__file__)), "--mcp", server["command"], *server["args"]]
+    server["command"] = str(PYTHON)
+    mcp_path.write_text(json.dumps(mcp, indent=2) + "\n")
     for arguments in (
         ["init", "--quiet"],
         ["add", "."],
@@ -946,7 +1006,7 @@ def check_marketplace_installation(port):
             f"plugins/{name}/mcp.json",
             f"plugins/{name}/skills/status/SKILL.md",
         ):
-            assert (root / relative).read_bytes() == (REPO / relative).read_bytes()
+            assert (root / relative).read_bytes() == (origin / relative).read_bytes()
         subprocess.run(
             [
                 str(PYTHON),
@@ -963,6 +1023,208 @@ def check_marketplace_installation(port):
         {"installed_roots": [str(root) for root in roots], "source": "git"},
     )
     print("Git marketplace installation roots verified", flush=True)
+
+
+def local_backend():
+    from dataclasses import replace
+
+    from memflow.manager import MemFlow
+    from memflow.models import SearchResult
+    from memflow.skills import load_skill
+    from tests.fakes import FakeSkillStore
+
+    case = os.environ["PROBE_CASE"]
+    store = FakeSkillStore()
+    record = replace(
+        load_skill(ROOT / "server-source", trust_state="trusted"), id="probe:" + case
+    )
+    store.add(record)
+
+    def search(query, **kwargs):
+        log("local-searches.jsonl", {"case": case, "query": query})
+        if case == "local_error":
+            raise RuntimeError("Fixture retrieval failure")
+        return [] if case == "local_empty" else [SearchResult(record, 0.9)]
+
+    store.search = search
+    return MemFlow(store=store, use_env=False)
+
+
+def local_fixture(mcp_mode, plugin_root):
+    sys.path.insert(0, plugin_root)
+    if mcp_mode:
+        import memflow.mcp_server as product
+
+        product._get_manager = local_backend
+        product.main()
+    else:
+        from memflow.claude_hook import main
+
+        main([], manager_factory=lambda _: local_backend())
+
+
+def mcp():
+    command = sys.argv[2:]
+    assert command[command.index("--profile") + 1] == "local"
+    if not os.environ["PROBE_CASE"].startswith("local_"):
+        os.execvp(command[0], command)
+    # Prepare the installed private interpreter before replacing only its backend.
+    subprocess.run(
+        [*command[:2], "ensure", "--profile", "local"],
+        check=True,
+        stdout=sys.stderr,
+        timeout=605,
+    )
+    root = Path(os.environ["CLAUDE_PLUGIN_ROOT"])
+    data = Path(os.environ["CLAUDE_PLUGIN_DATA"])
+    identity = (root / "plugin-runtime-id.txt").read_text().strip()
+    interpreter = next((data / "runtimes" / identity).glob("*/venv/bin/python"))
+    os.execv(
+        str(interpreter),
+        [str(interpreter), str(Path(__file__)), "--local-mcp", str(root)],
+    )
+
+
+def check_debug_local(port):
+    session = run_case(port, "local_on")
+    for case in ("local_off", "local_empty", "local_error", "local_unavailable"):
+        run_case(port, case)
+    run_case(port, "local_resume", resume=session)
+
+
+def verify_debug():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "debug_analyzer", REPO / "scripts/analyze-debug-log.py"
+    )
+    analyzer = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(analyzer)
+    logs = analyzer.load(ROOT / "debug-state/memflow/debug")
+    results = records("hook-results.jsonl")
+    models = records("model-requests.jsonl")
+    checks = []
+    for case in (
+        "success",
+        "warm",
+        "search_error",
+        "resume",
+        "retrieval_unavailable",
+        "local_on",
+        "local_off",
+        "local_empty",
+        "local_error",
+        "local_unavailable",
+        "local_resume",
+    ):
+        prompt = next(
+            row
+            for row in results
+            if row["case"] == case and row["event"] == "UserPromptSubmit"
+        )
+        host = prompt["input"]
+        assert host.get("prompt_id"), case
+        observed = [
+            row
+            for row in logs
+            if row["session_id"] == host["session_id"]
+            and row["prompt_id"] == host["prompt_id"]
+        ]
+        enabled = case not in {"warm", "local_off"}
+        unavailable = case in {"retrieval_unavailable", "local_unavailable"}
+        assert any(row["event"] == "prompt" for row in observed) == (
+            enabled and not unavailable
+        ), case
+        output = (
+            prompt["result"].get("hookSpecificOutput", {}).get("additionalContext", "")
+        )
+        if enabled and not unavailable:
+            if case in {"search_error", "local_error"}:
+                assert not output and not any(
+                    row["event"] == "catalog" for row in observed
+                ), case
+                failure = next(
+                    row for row in observed if row["event"] == "catalog_unavailable"
+                )
+                assert failure["reason"] == "retrieval_failed", case
+            else:
+                catalog = next(row for row in observed if row["event"] == "catalog")
+                assert catalog["text"] == output and catalog["metadata_complete"], case
+            assert (
+                next(row for row in observed if row["event"] == "prompt")["prompt"]
+                == host["prompt"]
+            )
+            assert "PROBE_SKILL_BODY" not in json.dumps(observed), case
+        first = next(row for row in models if row["case"] == case)
+        if output:
+            assert output in json.dumps(first["messages"], ensure_ascii=False).replace(
+                "\\n", "\n"
+            ).replace('\\"', '"'), case
+        elif case in {
+            "search_error",
+            "retrieval_unavailable",
+            "local_empty",
+            "local_error",
+            "local_unavailable",
+        }:
+            assert "PROBE_CATALOG_OK" not in json.dumps(first["messages"]), case
+        pre = [
+            row
+            for row in results
+            if row["case"] == case and row["event"] == "PreToolUse"
+        ]
+        if case not in {"resume", "local_resume"}:
+            assert pre, case
+        if pre:
+            assert all(
+                row["input"].get("prompt_id") == host["prompt_id"] for row in pre
+            ), case
+            calls = [
+                row
+                for row in logs
+                if row["event"] == "read_skill_called"
+                and row["session_id"] == host["session_id"]
+                and row["prompt_id"] == host["prompt_id"]
+            ]
+            assert len(calls) == (len(pre) if enabled else 0), case
+            assert all(call["tool_use_id"] for call in calls), case
+        if not case.startswith("local_"):
+            responses = [
+                row
+                for row in records("retrieval-responses.jsonl")
+                if row["prompt"] == host["prompt"]
+            ]
+            assert len(responses) == (0 if unavailable else 1), case
+            if responses:
+                assert responses[0]["include_scores"] == enabled
+                if case == "search_error":
+                    assert responses[0]["error"] == "retrieval_failed"
+                else:
+                    assert ("skills" in responses[0]["response"]) == enabled
+        else:
+            searches = [
+                row for row in records("local-searches.jsonl") if row["case"] == case
+            ]
+            assert len(searches) == (0 if unavailable else 1), case
+        assert prompt["seconds"] < 10, case
+        checks.append(
+            {"case": case, "seconds": round(prompt["seconds"], 3), "passed": True}
+        )
+    rendered = analyzer.render(logs)
+    assert "called later -> Prompt" in rendered
+    # Resume keeps the host session and its original JSONL file.
+    for original, resumed in (("success", "resume"), ("local_on", "local_resume")):
+        ids = [
+            next(
+                row["input"]["session_id"]
+                for row in results
+                if row["case"] == case and row["event"] == "UserPromptSubmit"
+            )
+            for case in (original, resumed)
+        ]
+        assert ids[0] == ids[1]
+    (ROOT / "debug-analysis.txt").write_text(rendered)
+    (ROOT / "debug-verification.json").write_text(json.dumps(checks, indent=2) + "\n")
 
 
 def run():
@@ -1007,6 +1269,9 @@ def run():
             run_resume(port, session)
             run_lifecycle(port)
             check_local_namespace(port)
+            run_case(port, "retrieval_unavailable")
+            check_debug_local(port)
+            verify_debug()
             verify()
         finally:
             service.terminate()
@@ -1016,6 +1281,10 @@ def run():
 if __name__ == "__main__":
     if len(sys.argv) > 1 and sys.argv[1] == "--serve":
         serve(int(sys.argv[2]))
+    elif len(sys.argv) > 1 and sys.argv[1] in {"--local-hook", "--local-mcp"}:
+        local_fixture(sys.argv[1] == "--local-mcp", sys.argv[2])
+    elif len(sys.argv) > 1 and sys.argv[1] == "--mcp":
+        mcp()
     elif len(sys.argv) > 1 and sys.argv[1] == "--hook":
         hook()
     else:

@@ -361,34 +361,35 @@ results. For the deployment smoke, ask Claude to select an operator-seeded skill
 from its catalog, read a supporting file and run its safe test script; verify that
 both MCP and bundle downloads use the configured client-reachable URL.
 
-Implementation validation on Linux x86_64 with Claude Code 2.1.220:
+Debug logging validation uses Linux x86_64 and Claude Code 2.1.220:
 
-- Python 3.10 suite: 1,144 passed, with the three opt-in backend tests skipped.
-- Backend capacity remains occupied through timed-out operations and recovers
-  after completion, queued cancellation and failures. Real TCP checks cover
-  slow response headers, body chunks and trailers. An isolated process check
-  verifies that delayed DNS cannot hold the helper open after its deadline.
-- MCP and HTTP checks distinguish capacity rejections from backend failures,
-  retain empty retrieval responses, and verify recovery after capacity is freed.
+- Repository tests cover exact post-dedupe catalogs, inline-body exclusion,
+  read observations, private concurrent storage, damaged records, analyzer
+  association, optional metadata errors and transport traces in both debug modes.
+- Independent worker-process tests stall connection, initialization, retrieval,
+  shutdown and the actual DNS executor path. Expired workers are killed and reaped
+  before the helper returns, without later context or response logging.
+- Backend capacity and real TCP checks cover timed-out operations, queued
+  cancellation, slow headers, body chunks and trailers, and recovery after
+  capacity is freed.
 - Separate helper processes restore concurrent reads to distinct directories
   after waiting more than one second. Deadline checks cover download time,
   lock contention, preservation of prior files and history, and cleanup's
   independent lock budget. These checks do not exercise Claude's parallel
   scheduling.
-- Backend checks on 2026-11-12: the remote flow passed against Qdrant 1.18.0 and an actual
-  BGE-small-en-v1.5 model producing 384-dimensional embeddings; both existing
-  Qdrant/stdio regression checks also passed.
-- Deterministic Claude host: cold/warm restoration, download error, corruption,
-  download timeout, hook timeout, retrieval failure and unavailable helper cases
-  passed. Interactive clear, compaction, independent execution ownership, exit
-  cleanup, selective resume guidance, both tool namespaces and actual marketplace
-  Git marketplace installation roots were also checked. Saved remote and local
-  settings reached their own hooks/MCP, and each profile loaded only its own
-  management skills with a separate private runtime.
-- Both profiles passed the installation smoke's default 31-second cold
-  delay and uv-free warm check. Ruff, formatting and shared runtime identity
-  checks passed.
+- The deterministic Claude fixture installs both entries through a temporary Git
+  marketplace. It checks saved settings, profile-specific management skills and
+  separate private runtimes, then debug on/off, prompt/read identifiers, exact
+  model-input catalogs, score delivery, empty output, resume and unavailable
+  runtime. Restoration failures, clear, compaction and execution cleanup remain
+  included. Local debug cases inject only the backend manager into the installed
+  hook/server, using its private interpreter.
+- Both profiles are checked with the installation smoke's default 31-second
+  cold delay and uv-free warm invocation. Metadata checks verify the shared
+  source root, explicit profile selection and absence of duplicated runtime code.
+  Ruff, formatting and shared runtime identity checks are also required.
 
-Authenticated real-model selection, a separate client machine, Linux arm64 and
-macOS arm64 were not exercised in this environment. The host fixture and local
-network checks must not be reported as those deployment checks.
+The debug-feature checks use deterministic backend/model fixtures. Live Qdrant,
+production embeddings, authenticated model selection, a separate client machine,
+Linux arm64 and macOS arm64 were not exercised for this feature. Fixture results
+must not be reported as those deployment checks.
