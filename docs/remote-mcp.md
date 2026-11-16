@@ -177,6 +177,28 @@ session ID. Logs persist across resume, clear, compaction and exit until you
 manually delete them. They are not uploaded, rotated or automatically expired.
 This debug log is separate from the ordinary privacy-preserving hook audit.
 
+Run the standard-library-only analyzer from either installed plugin's root
+(the plugin installation path is shown by Claude's plugin management), or from
+a source checkout:
+
+```sh
+uv run scripts/analyze-debug-log.py
+uv run scripts/analyze-debug-log.py /path/to/session.jsonl
+```
+
+The report groups observations by host session and prompt ID. A later read may
+mark every earlier matching exposure from the same plugin and source; the marker
+names the actual invocation prompt and preserves subagent and tool-call IDs.
+This is temporal association, not evidence that a recommendation caused the
+call. Missing/unknown prompt IDs remain unattributed, and calls without a
+preceding catalog remain visible. Empty catalogs, unsupported rendering and
+missing/incomplete observations are shown separately. The analyzer skips damaged
+records, removes duplicate observations and escapes terminal controls without
+changing log files.
+When a catalog's source identity is unknown, the report says
+`unknown source; linking skipped`. Unknown sources are not treated as equal, and
+read requests remain visible without being linked to those catalog entries.
+
 A recorded call means the request reached `PreToolUse`, regardless of later
 permission denial or execution failure. Neither successful completion nor actual
 skill use is inferred. Bodies, tool responses, restoration outcomes and

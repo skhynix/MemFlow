@@ -45,11 +45,12 @@ configuration, hooks and management skills. See [plugin development and
 validation](docs/remote-mcp.md#install-one-plugin) for the local marketplace
 workflow and installed-cache checks.
 
-Both plugins offer opt-in `debug` logging through `/plugin configure`.
-Logs contain full prompts, emitted catalogs and `read_skill` requests in
-`$XDG_STATE_HOME/memflow/debug` or `~/.local/state/memflow/debug` until you delete
-them. Requests are observations, not proof of successful execution or actual
-skill use. See [debug configuration and semantics](docs/remote-mcp.md#local-debug-logs).
+Both plugins offer opt-in `debug` logging through `/plugin configure`. Logs use
+`$XDG_STATE_HOME/memflow/debug` or `~/.local/state/memflow/debug` and persist until
+you delete them. Run `uv run scripts/analyze-debug-log.py` from the installed
+plugin root to inspect each prompt's emitted skills, dense similarity scores and
+later `read_skill` requests. Requests are observations, not proof of successful
+execution or actual skill use. See [debug configuration and semantics](docs/remote-mcp.md#local-debug-logs).
 
 ## Install the local Claude Code plugin
 
