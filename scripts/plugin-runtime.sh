@@ -38,6 +38,10 @@ case "$profile" in
     *) printf '%s\n' 'An explicit remote or local profile is required.' >&2; exit 2 ;;
 esac
 case "$mode" in ensure|diagnose|hook|mcp|catalog) ;; *) exit 2 ;; esac
+# A disabled read observer must not check readiness or start Python.
+if [ "$mode" = hook ] && [ "$event" = debug-read ] && [ "${CLAUDE_PLUGIN_OPTION_DEBUG:-}" != true ]; then
+    exit 0
+fi
 [ "$prepare_runtime" = false ] || [ "$mode" = mcp ] || exit 2
 case "$root" in /*) ;; *) printf '%s\n' 'An absolute plugin root is required.' >&2; exit 2 ;; esac
 case "$data" in /*) ;; *) printf '%s\n' 'An absolute plugin data path is required.' >&2; exit 2 ;; esac

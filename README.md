@@ -44,6 +44,12 @@ configuration, hooks and management skills. See [plugin development and
 validation](docs/remote-mcp.md#install-one-plugin) for the local marketplace
 workflow and installed-cache checks.
 
+The local plugin offers opt-in `debug` logging through `/plugin configure`.
+Logs contain full prompts, emitted catalogs and `read_skill` requests in
+`$XDG_STATE_HOME/memflow/debug` or `~/.local/state/memflow/debug` until you delete
+them. Requests are observations, not proof of successful execution or actual
+skill use. See [debug configuration and semantics](docs/remote-mcp.md#local-debug-logs).
+
 ## Install the local Claude Code plugin
 
 Install [uv 0.12.24](https://docs.astral.sh/uv/getting-started/installation/) and
@@ -65,6 +71,7 @@ settings are shared across your projects.
 | Configuration field | Value |
 | --- | --- |
 | Use system certificates during installation | Defaults to off. Enable for runtime downloads through a corporate CA trusted by the operating system |
+| Record local debug logs | Defaults to off. Save full prompts, emitted catalogs and read requests locally until manually deleted |
 | Qdrant URL | Existing HTTP(S) service endpoint |
 | Collection | Defaults to `memflow_skills` |
 | Qdrant API key | Optional; leave empty for unauthenticated access |

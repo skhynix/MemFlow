@@ -339,3 +339,29 @@ def test_local_audit_write_failure_is_distinct_from_retrieval(
     assert rows[-1]["reason"] == "audit_write_failed"
     assert "text" not in rows[-1] and "skills" not in rows[-1]
     assert str(audit_path) not in json.dumps(rows)
+
+
+@pytest.mark.parametrize("profile", ["local", "remote"])
+def test_disabled_launcher_never_checks_runtime(tmp_path, profile):
+    import subprocess
+
+    script = Path(__file__).resolve().parents[1] / "scripts/plugin-runtime.sh"
+    for value in ("false", "", "invalid"):
+        result = subprocess.run(
+            [
+                "/bin/sh",
+                str(script),
+                "hook",
+                "--profile",
+                profile,
+                "--event",
+                "debug-read",
+            ],
+            input="{}",
+            text=True,
+            capture_output=True,
+            env={"PATH": "/missing", "CLAUDE_PLUGIN_OPTION_DEBUG": value},
+            timeout=1,
+        )
+        assert result.returncode == 0
+        assert not result.stdout and not result.stderr

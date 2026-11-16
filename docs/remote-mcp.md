@@ -145,6 +145,38 @@ The installed cache can include repository tests and documentation. Both profile
 install the full MemFlow Python dependency set. Selective distribution files and
 remote-only dependencies are separate packaging choices.
 
+## Local debug logs
+
+The `memflow-local` plugin exposes **Record local debug logs** (`debug`) in `/plugin configure`,
+defaulting to off. Enable it for the local plugin and start a fresh session.
+The option is read from Claude's `CLAUDE_PLUGIN_OPTION_DEBUG` hook transport;
+only `true` enables it. No server debug setting or backend connection is needed
+to observe a `read_skill` invocation.
+
+Logs contain full prompts, host session and prompt IDs, the exact emitted
+`retrieved_skills_catalog_v1` text, emitted skill IDs/names/order/scores, and
+`PreToolUse` read requests. Scores are dense cosine similarities, not relevance
+probabilities. Local observations happen after rendering limits and session
+dedupe. Inline `selected_skills_xml_v1` keeps its normal model output but logs
+only a `catalog_unavailable` marker, never its body-bearing text.
+
+Files live under `$XDG_STATE_HOME/memflow/debug` when `XDG_STATE_HOME` is absolute
+and nonempty, otherwise `~/.local/state/memflow/debug`. The directory is private
+(`0700`), each session file is private (`0600`), and filenames hash the original
+session ID. Logs persist across resume, clear, compaction and exit until you
+manually delete them. They are not uploaded, rotated or automatically expired.
+This debug log is separate from the ordinary privacy-preserving hook audit.
+
+A recorded call means the request reached `PreToolUse`, regardless of later
+permission denial or execution failure. Neither successful completion nor actual
+skill use is inferred. Bodies, tool responses, restoration outcomes and
+credentials are excluded. An emitted catalog does not prove the host delivered
+it to the model; another hook or interruption may prevent delivery. A missing
+catalog record does not prove retrieval was empty: logging is best effort.
+
+With debug off, the read observer exits before runtime readiness checks or
+Python startup.
+
 ## Skill selection and local files
 
 1. The native `UserPromptSubmit` MCP hook requests a compact catalog. Bodies and

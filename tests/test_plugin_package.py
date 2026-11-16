@@ -77,6 +77,7 @@ def test_every_mcp_option_is_explicitly_mapped_without_shell_expansion():
     assert server["env"] == {
         "MEMFLOW_PLUGIN_" + name.upper(): "${user_config." + name + "}"
         for name in plugin["userConfig"]
+        if name != "debug"
     }
     assert all("user_config" not in arg for arg in server["args"])
 
@@ -89,8 +90,9 @@ def test_hook_registration_uses_runtime_variables_and_exact_read_matchers():
         "SessionEnd",
         "PostToolUse",
         "PostToolUseFailure",
+        "PreToolUse",
     }
-    for event in ("PostToolUse", "PostToolUseFailure"):
+    for event in ("PreToolUse", "PostToolUse", "PostToolUseFailure"):
         assert hooks[event][0]["matcher"] == f"^{READ_SKILL_TOOL_NAME}$"
     for entries in hooks.values():
         for entry in entries:

@@ -192,6 +192,12 @@
           "description": "Client budget including Base64, metadata and vectors. Match your deployment limit; the server may reject smaller requests.",
           "default": 33554432,
           "min": 1
+        },
+        "debug": {
+          "type": "boolean",
+          "title": "Record local debug logs",
+          "description": "Save full prompts, emitted catalogs and read invocations in private local files until you delete them.",
+          "default": false
         }
       },
       "strict": false,
@@ -265,6 +271,18 @@
               }
             ],
             "matcher": "^mcp__plugin_memflow-local_memflow__read_skill$"
+          }
+        ],
+        "PreToolUse": [
+          {
+            "matcher": "^mcp__plugin_memflow-local_memflow__read_skill$",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile local --event debug-read",
+                "timeout": 10
+              }
+            ]
           }
         ]
       }
