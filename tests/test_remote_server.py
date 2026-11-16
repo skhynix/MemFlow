@@ -178,7 +178,7 @@ def test_shared_catalog_omits_body_bundle_and_client_filesystem(
         {"prompt": "commit craft", "cwd": "/client/only"},
     )
     result = json.loads(content[0].text)
-    catalog = result["hookSpecificOutput"]["additionalContext"]
+    catalog = result["hook_output"]["hookSpecificOutput"]["additionalContext"]
     assert "commit-craft" in catalog
     assert backend.record.content not in catalog
     assert "/private/source" not in catalog
@@ -200,7 +200,7 @@ def test_retrieval_failure_returns_empty_hook_output(settings, backend, slow):
     backend.manager.search_skills = fail
     server = create_server(replace(settings, retrieval_timeout_seconds=0.01))
     content = call(server, "retrieve_context", {"prompt": "task"})
-    assert json.loads(content[0].text) == {}
+    assert json.loads(content[0].text) == {"hook_output": {}}
 
 
 def test_backend_capacity_survives_response_timeouts():
@@ -278,6 +278,35 @@ def http_tool(client, name, arguments=None):
     return response.json()["result"]
 
 
+@pytest.mark.parametrize("failure", ["backend", "timeout", "empty"])
+def test_debug_retrieval_reports_sanitized_errors_over_mcp(settings, backend, failure):
+    def fail(*args, **kwargs):
+        if failure == "timeout":
+            time.sleep(0.05)
+        raise RuntimeError("PRIVATE_BACKEND_DETAILS")
+
+    if failure == "empty":
+        backend.store.search_results = []
+    else:
+        backend.manager.search_skills = fail
+    server = create_server(replace(settings, retrieval_timeout_seconds=0.01))
+    with TestClient(
+        server.streamable_http_app(), base_url="http://localhost"
+    ) as client:
+        result = http_tool(
+            client, "retrieve_context", {"prompt": "task", "include_scores": True}
+        )
+    assert result["isError"] == (failure != "empty")
+    if failure == "empty":
+        assert json.loads(result["content"][0]["text"]) == {
+            "hook_output": {},
+            "skills": [],
+        }
+    else:
+        assert "Catalog retrieval failed" in result["content"][0]["text"]
+    assert "PRIVATE_BACKEND_DETAILS" not in json.dumps(result)
+
+
 def test_capacity_rejections_report_busy_without_backend_access(
     settings, backend, monkeypatch
 ):
@@ -319,7 +348,7 @@ def test_capacity_rejections_report_busy_without_backend_access(
             }
             retrieved = http_tool(client, "retrieve_context", {"prompt": "task"})
             assert not retrieved["isError"]
-            assert json.loads(retrieved["content"][0]["text"]) == {}
+            assert json.loads(retrieved["content"][0]["text"]) == {"hook_output": {}}
             download = client.get("/bundles", params={"skill_id": backend.record.id})
             assert download.status_code == 503
             assert download.json() == {
@@ -361,7 +390,7 @@ def test_backend_failures_remain_unavailable(settings, backend, monkeypatch, fai
             "state": "unavailable",
         }
         retrieved = http_tool(client, "retrieve_context", {"prompt": "task"})
-        assert json.loads(retrieved["content"][0]["text"]) == {}
+        assert json.loads(retrieved["content"][0]["text"]) == {"hook_output": {}}
         download = client.get("/bundles", params={"skill_id": backend.record.id})
         assert download.status_code == 503
         assert download.json() == {"error": "MemFlow skill store is unavailable."}
@@ -397,3 +426,77 @@ def test_central_config_is_explicit_and_validated(tmp_path, settings, monkeypatc
         path.write_text(json.dumps({**values, key: bad}))
         with pytest.raises(ConfigurationError):
             RemoteSettings.from_file(path)
+
+
+@pytest.mark.parametrize("scores", [False, True])
+def test_score_metadata_matches_render_budget(settings, backend, scores):
+    server = create_server(settings)
+    result = json.loads(
+        call(server, "retrieve_context", {"prompt": "task", "include_scores": scores})[
+            0
+        ].text
+    )
+    assert ("skills" in result) is scores
+    if scores:
+        assert result["skills"] == [
+            {"id": backend.record.id, "name": "commit-craft", "rank": 1, "score": 0.9}
+        ]
+    tiny = create_server(
+        replace(settings, rendering={**settings.rendering, "max_chars": 1})
+    )
+    empty = json.loads(
+        call(tiny, "retrieve_context", {"prompt": "task", "include_scores": scores})[
+            0
+        ].text
+    )
+    assert empty == {"hook_output": {}, **({"skills": []} if scores else {})}
+
+
+@pytest.mark.parametrize("scores", [False, True])
+def test_helper_transport_initializes_and_calls_once_without_listing(
+    settings, backend, monkeypatch, scores
+):
+    import httpx
+
+    from memflow.remote_client import _retrieve_response, validate_catalog_response
+
+    server = create_server(settings)
+    app = server.streamable_http_app()
+    trace = []
+
+    async def traced(scope, receive, send):
+        async def incoming():
+            message = await receive()
+            if message.get("body") and scope.get("method") == "POST":
+                trace.append(json.loads(message["body"]))
+            return message
+
+        await app(scope, incoming, send)
+
+    original = httpx.AsyncClient
+    monkeypatch.setattr(
+        httpx,
+        "AsyncClient",
+        lambda **kw: original(transport=httpx.ASGITransport(app=traced), **kw),
+    )
+
+    async def scenario():
+        async with server.session_manager.run():
+            return await _retrieve_response(
+                "http://localhost", "task", "/client", scores
+            )
+
+    result = asyncio.run(scenario())
+    output, metadata = validate_catalog_response(result, scores)
+    assert "commit-craft" in output["hookSpecificOutput"]["additionalContext"]
+    assert (metadata is not None) is scores
+    assert [row["method"] for row in trace] == [
+        "initialize",
+        "notifications/initialized",
+        "tools/call",
+    ]
+    assert trace[-1]["params"]["arguments"] == {
+        "prompt": "task",
+        "cwd": "/client",
+        "include_scores": scores,
+    }

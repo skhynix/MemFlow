@@ -18,6 +18,7 @@ from urllib.parse import urlencode
 
 import anyio
 from mcp.server.fastmcp import FastMCP
+from mcp.server.fastmcp.exceptions import ToolError
 from mcp.server.transport_security import TransportSecuritySettings
 from mcp.types import ToolAnnotations
 from starlette.responses import JSONResponse
@@ -261,18 +262,21 @@ def create_server(settings: RemoteSettings) -> FastMCP:
         return result
 
     @server.tool(annotations=readonly, structured_output=False)
-    async def retrieve_context(prompt: str, cwd: str = "") -> str:
+    async def retrieve_context(
+        prompt: str, cwd: str = "", include_scores: bool = False
+    ) -> str:
         """Render a compact catalog; client cwd is query text, never a local path."""
         try:
             result = await _bounded(
-                partial(retrieve, prompt, cwd, False),
+                partial(retrieve, prompt, cwd, include_scores),
                 settings.retrieval_timeout_seconds,
                 slots,
             )
-            result = result["hook_output"]
         except Exception:
-            result = {}
-        # Claude's native MCP hook reads hook JSON from text content.
+            if include_scores:
+                raise ToolError("Catalog retrieval failed") from None
+            result = {"hook_output": {}}
+        # The one-shot helper forwards only hook_output to Claude.
         return json.dumps(result, ensure_ascii=False)
 
     @server.tool(annotations=readonly, structured_output=True)

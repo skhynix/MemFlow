@@ -28,6 +28,12 @@
           "title": "Use system certificates during installation",
           "description": "Use operating system certificates for runtime installation downloads. Does not change service TLS verification.",
           "default": false
+        },
+        "debug": {
+          "type": "boolean",
+          "title": "Record local debug logs",
+          "description": "Save full prompts, emitted catalogs and read invocations in private local files until you delete them.",
+          "default": false
         }
       },
       "strict": false,
@@ -39,14 +45,9 @@
           {
             "hooks": [
               {
-                "type": "mcp_tool",
-                "server": "plugin:memflow:memflow",
-                "tool": "retrieve_context",
-                "input": {
-                  "prompt": "${prompt}",
-                  "cwd": "${cwd}"
-                },
-                "timeout": 5
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile remote",
+                "timeout": 10
               }
             ]
           }
@@ -91,6 +92,18 @@
               {
                 "type": "command",
                 "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile remote",
+                "timeout": 10
+              }
+            ]
+          }
+        ],
+        "PreToolUse": [
+          {
+            "matcher": "^mcp__plugin_memflow_memflow__read_skill$",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile remote --event debug-read",
                 "timeout": 10
               }
             ]

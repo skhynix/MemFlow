@@ -108,7 +108,7 @@ def test_remote_plugin_has_only_service_configuration_and_local_controls():
     root = REPO / "plugins/memflow"
     plugin = PLUGINS["memflow"]
     assert plugin["name"] == "memflow"
-    assert set(plugin["userConfig"]) == {"service_url", "install_system_certs"}
+    assert set(plugin["userConfig"]) == {"service_url", "install_system_certs", "debug"}
     servers = json.loads((root / "mcp.json").read_text())["mcpServers"]
     assert servers == {
         "memflow": {"type": "http", "url": "${user_config.service_url}/mcp"}
@@ -132,9 +132,9 @@ def test_remote_plugin_has_only_service_configuration_and_local_controls():
     )
     hooks = plugin["hooks"]
     search = hooks["UserPromptSubmit"][0]["hooks"][0]
-    assert search["type"] == "mcp_tool"
-    assert search["server"] == "plugin:memflow:memflow"
-    assert search["tool"] == "retrieve_context"
+    assert search["type"] == "command"
+    assert search["timeout"] == 10
+    assert "plugin-runtime.sh" in search["command"]
     restore = hooks["PostToolUse"][0]
     assert restore["matcher"] == "^mcp__plugin_memflow_memflow__read_skill$"
     assert restore["hooks"][0]["timeout"] > 20

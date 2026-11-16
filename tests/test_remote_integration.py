@@ -137,7 +137,7 @@ def test_remote_live_retrieval_read_restore_and_no_provisioning(tmp_path, monkey
                             "prompt": "Check a release using the bundled reference and executable script"
                         },
                     )
-                    catalog_text = json.loads(catalog.content[0].text)[
+                    catalog_text = json.loads(catalog.content[0].text)["hook_output"][
                         "hookSpecificOutput"
                     ]["additionalContext"]
                     assert record.id in catalog_text

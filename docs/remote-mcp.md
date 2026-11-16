@@ -3,7 +3,8 @@
 MemFlow 0.2.0 provides the `memflow` and `memflow-local` Claude plugins.
 The `memflow` plugin connects directly to a central Streamable HTTP MCP service.
 The service owns retrieval and backend configuration. Ordinary users configure
-one service URL and an optional runtime-installation certificate setting.
+one service URL, an optional runtime-installation certificate setting, and optional
+local debug logging.
 `memflow-local` keeps the stdio implementation, including explicit registration
 and synchronization. Enable only one plugin in a Claude execution.
 
@@ -147,8 +148,8 @@ remote-only dependencies are separate packaging choices.
 
 ## Local debug logs
 
-The `memflow-local` plugin exposes **Record local debug logs** (`debug`) in `/plugin configure`,
-defaulting to off. Enable it for the local plugin and start a fresh session.
+Both plugins expose **Record local debug logs** (`debug`) in `/plugin configure`,
+defaulting to off. Enable it for the selected plugin and start a fresh session.
 The option is read from Claude's `CLAUDE_PLUGIN_OPTION_DEBUG` hook transport;
 only `true` enables it. No server debug setting or backend connection is needed
 to observe a `read_skill` invocation.
@@ -159,6 +160,15 @@ Logs contain full prompts, host session and prompt IDs, the exact emitted
 probabilities. Local observations happen after rendering limits and session
 dedupe. Inline `selected_skills_xml_v1` keeps its normal model output but logs
 only a `catalog_unavailable` marker, never its body-bearing text.
+
+Once the Python observer is running, a failed local prompt audit write records
+`catalog_unavailable` with reason `audit_write_failed`. This is the ordinary
+audit log that gates local context output, separate from best-effort debug
+logging. Other caught local hook failures and remote configuration, transport
+or retrieval failures use reason `retrieval_failed`, without exception details.
+A successful retrieval that emits nothing records an empty `catalog`.
+With debug enabled, server-side retrieval failures use a sanitized MCP error so
+the helper can retain this distinction while forwarding no context to Claude.
 
 Files live under `$XDG_STATE_HOME/memflow/debug` when `XDG_STATE_HOME` is absolute
 and nonempty, otherwise `~/.local/state/memflow/debug`. The directory is private
@@ -174,13 +184,31 @@ credentials are excluded. An emitted catalog does not prove the host delivered
 it to the model; another hook or interruption may prevent delivery. A missing
 catalog record does not prove retrieval was empty: logging is best effort.
 
-With debug off, the read observer exits before runtime readiness checks or
-Python startup.
+Remote servers and plugins must be updated together. `retrieve_context(prompt,
+cwd="", include_scores=False)` returns one MCP text JSON envelope containing
+`hook_output`, plus emitted `skills` metadata only when requested. The helper
+uses its local debug setting for `include_scores` and never forwards scores to
+Claude. Invalid optional metadata preserves valid context and is marked
+incomplete. The helper performs MCP initialization and one typed tool request,
+without tool discovery, retries or old-server fallbacks.
+
+One five-second deadline covers connection, initialization, retrieval and
+transport shutdown inside the ten-second command hook. Unavailable runtime or
+timeout skips catalog injection with a diagnostic; conversation can continue.
+Expired work cannot emit late context or append a response. Logging failures also
+leave computed context and lifecycle behavior intact. With debug off, the read
+observer exits before runtime readiness checks or Python startup.
+Remote prompt retrieval starts a helper and a bounded worker, including MCP
+initialization, on every prompt even with debug off. It requires a prepared local
+runtime and has process-start and connection overhead; the deterministic host
+fixture does not measure the added latency relative to a native MCP hook.
 
 ## Skill selection and local files
 
-1. The native `UserPromptSubmit` MCP hook requests a compact catalog. Bodies and
-   bundles are absent from this catalog and from `list_skills`.
+1. The `UserPromptSubmit` command helper makes one `retrieve_context` request
+   over HTTP MCP and forwards only its catalog to Claude. Bodies and bundles are
+   absent from this catalog and from `list_skills`. This path requires a ready
+   local runtime even when debug is off.
 2. Claude selects an exact ID and calls
    `mcp__plugin_memflow_memflow__read_skill`.
 3. The raw result says `requires_local_restore`. It contains download metadata,

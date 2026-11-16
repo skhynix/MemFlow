@@ -24,7 +24,8 @@ Remote users need only the service base URL and uv 0.12.24. With Claude Code
 
 Select `memflow` and set `service_url`, without a trailing slash. The service
 owns Qdrant, embedding configuration and retrieval policy. Startup prepares the
-local helper; each selected skill is downloaded and restored by a local hook.
+local helper; prompt retrieval and selected-skill restoration use this helper,
+including when debug logging is off.
 `/memflow:status` distinguishes helper readiness from service connectivity.
 `/memflow:list` lists shared metadata; explicit `/memflow:catalog` operations run
 locally even when MCP is disconnected. Remote registration and sync are deferred.
@@ -44,7 +45,7 @@ configuration, hooks and management skills. See [plugin development and
 validation](docs/remote-mcp.md#install-one-plugin) for the local marketplace
 workflow and installed-cache checks.
 
-The local plugin offers opt-in `debug` logging through `/plugin configure`.
+Both plugins offer opt-in `debug` logging through `/plugin configure`.
 Logs contain full prompts, emitted catalogs and `read_skill` requests in
 `$XDG_STATE_HOME/memflow/debug` or `~/.local/state/memflow/debug` until you delete
 them. Requests are observations, not proof of successful execution or actual
