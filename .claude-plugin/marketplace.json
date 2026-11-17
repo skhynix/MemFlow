@@ -7,7 +7,7 @@
     {
       "name": "memflow",
       "source": "./",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "description": "Retrieve shared skills from a central MemFlow service.",
       "author": {
         "name": "SK hynix"
@@ -101,7 +101,7 @@
     {
       "name": "memflow-local",
       "source": "./",
-      "version": "0.1.0",
+      "version": "0.2.0",
       "description": "Retrieve and manage skills through a local stdio MCP server.",
       "author": {
         "name": "SK hynix"

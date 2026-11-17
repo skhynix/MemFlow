@@ -1,5 +1,6 @@
 # Central MemFlow service and Claude plugins
 
+MemFlow 0.2.0 provides the `memflow` and `memflow-local` Claude plugins.
 The `memflow` plugin connects directly to a central Streamable HTTP MCP service.
 The service owns retrieval and backend configuration. Ordinary users configure
 one service URL and an optional runtime-installation certificate setting.
@@ -89,8 +90,13 @@ collection settings, or a project retrieval file.
 For local stdio usage, select `memflow-local@memflow-plugins` instead, and configure
 its Qdrant and embedding fields. Commands use `/memflow-local:status`,
 `/memflow-local:add`, `/memflow-local:sync`, `/memflow-local:list` and
-`/memflow-local:catalog`. Existing plugin installations are not migrated; remove
-the old installation and select the intended variant explicitly.
+`/memflow-local:catalog`.
+
+Users of the original local `memflow` 0.1.0 plugin should remove that installation
+and install `memflow-local@memflow-plugins` 0.2.0 to retain direct Qdrant access.
+Configure its Qdrant and embedding settings through `/plugin configure`.
+For central service access, select `memflow` 0.2.0 and configure `service_url`.
+Existing plugin settings are not migrated automatically.
 
 Both profiles prepare a private Python 3.12 runtime. Remote startup and resume
 prepare the helper before normal skill use; a read hook never installs it.
