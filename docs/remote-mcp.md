@@ -1,6 +1,6 @@
 # Central MemFlow service and Claude plugins
 
-MemFlow 0.2.0 provides the `memflow` and `memflow-local` Claude plugins.
+MemFlow 0.3.0 provides the `memflow` and `memflow-local` Claude plugins.
 The `memflow` plugin connects directly to a central Streamable HTTP MCP service.
 The service owns retrieval and backend configuration. Ordinary users configure
 one service URL, an optional runtime-installation certificate setting, and optional
@@ -94,9 +94,9 @@ its Qdrant and embedding fields. Commands use `/memflow-local:status`,
 `/memflow-local:catalog`.
 
 Users of the original local `memflow` 0.1.0 plugin should remove that installation
-and install `memflow-local@memflow-plugins` 0.2.0 to retain direct Qdrant access.
+and install `memflow-local@memflow-plugins` 0.3.0 to retain direct Qdrant access.
 Configure its Qdrant and embedding settings through `/plugin configure`.
-For central service access, select `memflow` 0.2.0 and configure `service_url`.
+For central service access, select `memflow` 0.3.0 and configure `service_url`.
 Existing plugin settings are not migrated automatically.
 
 Both profiles prepare a private Python 3.12 runtime. Remote startup and resume
@@ -206,7 +206,8 @@ credentials are excluded. An emitted catalog does not prove the host delivered
 it to the model; another hook or interruption may prevent delivery. A missing
 catalog record does not prove retrieval was empty: logging is best effort.
 
-Remote servers and plugins must be updated together. `retrieve_context(prompt,
+Upgrade remote servers and plugins to 0.3.0 together. The 0.2.0 native hook
+response is incompatible with the 0.3.0 command helper. `retrieve_context(prompt,
 cwd="", include_scores=False)` returns one MCP text JSON envelope containing
 `hook_output`, plus emitted `skills` metadata only when requested. The helper
 uses its local debug setting for `include_scores` and never forwards scores to
