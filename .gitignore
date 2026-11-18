@@ -60,6 +60,7 @@ scripts/qdrant_data/
 # Benchmark datasets (downloaded/cloned inputs)
 benchmark/skill_ret_bench/data/
 benchmark/skill_reason_bench/data/
+benchmark/skill_feed_bench/data/
 
 # Benchmark results (every harness writes to the root results/ by default;
 # charts are regenerable from those JSONs via plot_recall_curves.py and stay

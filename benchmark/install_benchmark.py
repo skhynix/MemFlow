@@ -6,6 +6,7 @@
 
 Usage:
     uv run benchmark/install_benchmark.py skill_ret_bench [--force] [--commit-hash-skillret <hash>]
+    uv run benchmark/install_benchmark.py skill_feed_bench [--force]
     uv run benchmark/install_benchmark.py all [--force] [--commit-hash-skillret <hash>]
 """
 
@@ -14,12 +15,22 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.request
 from pathlib import Path
 
 SKILL_RET_BENCH_URL = "https://huggingface.co/datasets/ThakiCloud/SKILLRET"
 SKILL_RET_BENCH_PATH = "benchmark/skill_ret_bench/data/SKILLRET"
 SKILL_RET_QUERIES_JSONL = "data/queries/test.jsonl"
 SKILL_RET_CORPUS_JSONL = "data/skills/test.jsonl"
+
+SKILLFEED_REPO = "ggotlogg/SkillFeed"
+SKILLFEED_OUT_DIR = "benchmark/skill_feed_bench/data/SkillFeed"
+# One eval file carries everything: full skill bodies are embedded per sample
+# (skill_body_is_full), so the 2.9 GB skills_indexed_full.jsonl stays remote.
+SKILLFEED_TEST_JSONL = "test.jsonl"
+# Real file is ~27 MB; a stub or truncated download (e.g. an HTML error page
+# saved under the right name) must not pass as installed.
+SKILLFEED_MIN_BYTES = 20_000_000
 
 
 def run_cmd(cmd: list[str], cwd: Path | None = None) -> None:
@@ -85,6 +96,51 @@ def install_skill_ret_bench(
     print(f"  queries: {os.fspath(queries_jsonl)}")
 
 
+def install_skill_feed_bench(force: bool = False) -> None:
+    """Download the SkillFeed eval file (HuggingFace, MIT) via plain HTTPS.
+
+    Only ``test.jsonl`` is fetched — it embeds the full body of every
+    ground-truth and hard-negative skill, which is all the benchmark needs.
+    No git-lfs and no ``huggingface_hub`` install required (same fallback
+    strategy as skill_reason_bench's downloader, which this mirrors).
+    """
+    project_root = Path(__file__).resolve().parent.parent
+    out_dir = project_root / SKILLFEED_OUT_DIR
+    out_path = out_dir / SKILLFEED_TEST_JSONL
+
+    if out_path.exists() and not force:
+        size = out_path.stat().st_size
+        if size >= SKILLFEED_MIN_BYTES:
+            print(f"skill_feed_bench already installed: {out_path} ({size} bytes)")
+            return
+        print(
+            f"Existing file looks truncated ({size} bytes < "
+            f"{SKILLFEED_MIN_BYTES}); redownloading..."
+        )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    url = f"https://huggingface.co/datasets/{SKILLFEED_REPO}/resolve/main/{SKILLFEED_TEST_JSONL}"
+    print(f"Downloading {url} ...")
+    # Stream to a temp name; a failed download must never masquerade as an
+    # installed dataset under the final filename.
+    temp_path = out_path.with_suffix(".jsonl.part")
+    try:
+        urllib.request.urlretrieve(url, str(temp_path))
+        size = temp_path.stat().st_size
+        if size < SKILLFEED_MIN_BYTES:
+            raise SystemExit(
+                f"Downloaded file is only {size} bytes (expected ~27 MB); "
+                f"the HF endpoint may have returned an error page. Delete "
+                f"{out_path} and retry."
+            )
+        temp_path.replace(out_path)
+    finally:
+        temp_path.unlink(missing_ok=True)
+
+    print("skill_feed_bench installed successfully")
+    print(f"  test.jsonl: {os.fspath(out_path)}")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Install benchmark dependencies")
     subparsers = parser.add_subparsers(dest="command", required=True)
@@ -99,6 +155,13 @@ def main() -> int:
         "--commit-hash-skillret", help="Install specific commit of SkillRet dataset"
     )
 
+    # skill_feed_bench
+    p_skill_feed = subparsers.add_parser(
+        "skill_feed_bench",
+        help="Download SkillFeed test.jsonl from HuggingFace (no git-lfs)",
+    )
+    p_skill_feed.add_argument("--force", action="store_true", help="Force reinstall")
+
     # all
     p2 = subparsers.add_parser("all", help="Install all benchmarks")
     p2.add_argument("--force", action="store_true", help="Force reinstall")
@@ -110,8 +173,11 @@ def main() -> int:
 
     if args.command == "skill_ret_bench":
         install_skill_ret_bench(force=args.force, commit_hash=args.commit_hash_skillret)
-    if args.command == "all":
+    elif args.command == "skill_feed_bench":
+        install_skill_feed_bench(force=args.force)
+    elif args.command == "all":
         install_skill_ret_bench(force=args.force, commit_hash=args.commit_hash_skillret)
+        install_skill_feed_bench(force=args.force)
 
     return 0
 
