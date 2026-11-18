@@ -621,3 +621,121 @@ def test_skillreason_missing_checksum_entry_fails(tmp_path, monkeypatch):
     )
     with pytest.raises(prep.PreparationError, match="checksum"):
         prep.ensure_dataset(tmp_path, "skillreason")
+
+
+# --- SkillFeed suite -------------------------------------------------------
+
+
+def make_skillfeed_sample(sample_id, skill_id, body="document body"):
+    return {
+        "sample_id": sample_id,
+        "label_type": "matched",
+        "task": {"description": "task text"},
+        "ground_truth_skill": {
+            "skill_id": skill_id,
+            "skill_name": skill_id.title(),
+            "skill_description": "description",
+            "skill_body_excerpt": body,
+            "skill_body_is_full": True,
+        },
+        "hard_negative_skills": [
+            {
+                "skill_id": f"{skill_id}-hard",
+                "skill_name": "Hard",
+                "skill_description": "near miss",
+                "skill_body_excerpt": "confusing body",
+                "skill_body_is_full": True,
+            }
+        ],
+    }
+
+
+@pytest.fixture
+def skillfeed_dataset(tmp_path, monkeypatch):
+    base = tmp_path / prep.SKILLFEED_OUT_DIR
+    path = base / prep.SKILLFEED_TEST_JSONL
+    write_jsonl(
+        path,
+        [
+            make_skillfeed_sample("s1", "alpha"),
+            make_skillfeed_sample("s2", "beta", body="x" * 30_000),
+        ],
+    )
+    monkeypatch.setattr(
+        prep,
+        "install_skill_feed_bench",
+        lambda **kw: pytest.fail("must reuse dataset"),
+    )
+    return prep.ensure_dataset(tmp_path, "skillfeed")
+
+
+def test_skillfeed_reuses_installed_eval_file(skillfeed_dataset):
+    assert skillfeed_dataset.corpus_path == skillfeed_dataset.queries_path
+
+
+def test_skillfeed_corpus_is_deduplicated_and_id_namespaced(skillfeed_dataset):
+    records = list(prep._records(skillfeed_dataset))
+    ids = [record.id for record in records]
+    assert ids == [
+        "skillfeed:alpha",
+        "skillfeed:alpha-hard",
+        "skillfeed:beta",
+        "skillfeed:beta-hard",
+    ]
+
+
+def test_skillfeed_seeds_full_bodies_under_shared_budget(
+    skillfeed_dataset, config, monkeypatch
+):
+    monkeypatch.setenv("VECTOR_EMBEDDING_MAX_TOKENS", "40000")
+    records = list(prep._records(skillfeed_dataset))
+    longest = max(len(record.content) for record in records)
+    assert longest == 30_000
+    assert prep._document_config()["max_tokens"] == 40000
+
+
+def test_skillfeed_blank_gold_id_aborts_before_store(skillfeed_dataset, backend):
+    path = skillfeed_dataset.corpus_path
+    broken = make_skillfeed_sample("s2", "beta")
+    broken["ground_truth_skill"]["skill_id"] = "  "
+    write_jsonl(path, [make_skillfeed_sample("s1", "alpha"), broken])
+    dataset = prep.Dataset("skillfeed", path, path)
+    with pytest.raises(prep.PreparationError, match="s2.*no gold skill"):
+        with prep.prepared_benchmark(dataset):
+            pytest.fail("blank gold id must prevent evaluation")
+    assert backend.stores == []
+
+
+def test_skillfeed_prepared_flow_seeds_unique_corpus(skillfeed_dataset, backend):
+    with prep.prepared_benchmark(skillfeed_dataset, mode="hybrid") as prepared:
+        assert prepared.corpus_size == 4
+        assert prepared.memflow.hybrid_search is True
+    assert sorted(backend.seeded) == [
+        "skillfeed:alpha",
+        "skillfeed:alpha-hard",
+        "skillfeed:beta",
+        "skillfeed:beta-hard",
+    ]
+    assert backend.stores[-1].kwargs["strict_embedding"] is True
+
+
+def test_skillfeed_runner_aborts_on_unusable_queries(tmp_path, monkeypatch):
+    from benchmark import runner
+
+    base = tmp_path / prep.SKILLFEED_OUT_DIR
+    path = base / prep.SKILLFEED_TEST_JSONL
+    write_jsonl(path, [make_skillfeed_sample("s1", "alpha")])
+    monkeypatch.setattr(
+        prep,
+        "install_skill_feed_bench",
+        lambda **kw: pytest.fail("must reuse dataset"),
+    )
+    dataset = prep.ensure_dataset(tmp_path, "skillfeed")
+    # Duplicate sample_id values must fail query validation before any store.
+    write_jsonl(
+        path,
+        [make_skillfeed_sample("s1", "alpha"), make_skillfeed_sample("s1", "beta")],
+    )
+    dataset = prep.Dataset("skillfeed", path, path)
+    with pytest.raises(runner.BenchmarkError, match="duplicate sample_id"):
+        runner._load_queries(dataset, None, 42)

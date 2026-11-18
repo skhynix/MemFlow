@@ -23,8 +23,12 @@ from benchmark.install_benchmark import (
     SKILL_RET_BENCH_PATH,
     SKILL_RET_CORPUS_JSONL,
     SKILL_RET_QUERIES_JSONL,
+    SKILLFEED_OUT_DIR,
+    SKILLFEED_TEST_JSONL,
+    install_skill_feed_bench,
     install_skill_ret_bench,
 )
+from benchmark.skill_feed_bench import adapter as feed
 from benchmark.skill_reason_bench import adapter as reason
 from benchmark.skill_reason_bench import download_data
 from benchmark.skill_ret_bench import adapter as ret
@@ -105,10 +109,54 @@ def ensure_dataset(root: Path, suite: str) -> Dataset:
             raise PreparationError(
                 "SkillReason checksum validation failed; repair the dataset before running."
             ) from exc
+    elif suite == "skillfeed":
+        # The eval file embeds every corpus skill, so one file is both corpus
+        # and query bank.
+        base = root / SKILLFEED_OUT_DIR
+        dataset = Dataset(
+            suite, base / SKILLFEED_TEST_JSONL, base / SKILLFEED_TEST_JSONL
+        )
+        if not dataset.corpus_path.exists():
+            install_skill_feed_bench()
+        if not dataset.corpus_path.exists():
+            raise PreparationError(
+                "SkillFeed test.jsonl could not be installed; run "
+                "`uv run benchmark/install_benchmark.py skill_feed_bench`."
+            )
     else:
         raise PreparationError(f"Unsupported benchmark suite: {suite}")
-    _validate_queries(dataset)
+    if suite != "skillfeed":
+        _validate_queries(dataset)
     return dataset
+
+
+def _skillfeed_corpus(
+    corpus_path: Path,
+) -> dict[str, tuple[feed.SkillFeedRecord, bool]]:
+    try:
+        samples = list(feed.iter_skillfeed_samples(corpus_path))
+    except (ValueError, json.JSONDecodeError) as exc:
+        raise PreparationError(
+            f"Invalid SkillFeed eval file {corpus_path}: {exc}"
+        ) from exc
+    if not samples:
+        raise PreparationError(f"Empty SkillFeed eval file: {corpus_path}")
+    return feed.collect_corpus_skills(samples, corpus_mode=feed.DEFAULT_CORPUS_MODE)
+
+
+def _skillfeed_records(corpus_path: Path) -> list[SkillRecord]:
+    """Deterministic corpus records in harness order (first occurrence wins).
+
+    Bodies are embedded whole; the shared ``VECTOR_EMBEDDING_MAX_TOKENS``
+    budget applies inside the SDK exactly as in the other suites.
+    """
+    records: list[SkillRecord] = []
+    for record, _body_is_full in _skillfeed_corpus(corpus_path).values():
+        skill = feed.skillfeed_record_to_skill(record, USER_ID)
+        if not skill.content.strip():
+            raise PreparationError(f"Corpus record {skill.id!r} has no content.")
+        records.append(QdrantStore._sanitize_content(skill))
+    return records
 
 
 def _validate_queries(dataset: Dataset, corpus_ids: set[str] | None = None) -> None:
@@ -199,7 +247,27 @@ def _document_config() -> dict[str, Any]:
     }
 
 
+def _validate_skillfeed_gold(dataset: Dataset, corpus_ids: set[str]) -> None:
+    """Every sample's gold skill must exist in the reconstructed corpus."""
+    for number, sample in enumerate(
+        feed.iter_skillfeed_samples(dataset.queries_path), 1
+    ):
+        gold = sample.get("ground_truth_skill") or {}
+        raw_id = str(gold.get("skill_id", "")).strip()
+        sample_id = str(sample.get("sample_id", number))
+        if not raw_id:
+            raise PreparationError(f"SkillFeed sample {sample_id} has no gold skill.")
+        if feed.skillfeed_skill_id(raw_id) not in corpus_ids:
+            raise PreparationError(
+                f"SkillFeed sample {sample_id} references a gold skill absent "
+                "from the reconstructed corpus; reinstall test.jsonl."
+            )
+
+
 def _records(dataset: Dataset) -> Iterator[SkillRecord]:
+    if dataset.suite == "skillfeed":
+        yield from _skillfeed_records(dataset.corpus_path)
+        return
     for raw in _jsonl(dataset.corpus_path):
         key = "id" if dataset.suite == "skillret" else "skill_id"
         if not isinstance(raw.get(key), str) or not raw[key].strip():
@@ -386,7 +454,10 @@ def prepared_benchmark(
         raise PreparationError("Search mode must be dense or hybrid.")
     config = _document_config()
     fingerprint, expected = _fingerprint(dataset, config)
-    _validate_queries(dataset, expected)
+    if dataset.suite == "skillfeed":
+        _validate_skillfeed_gold(dataset, expected)
+    else:
+        _validate_queries(dataset, expected)
     name = f"memflow_bench_{dataset.suite}_{fingerprint}"
     endpoint = _endpoint_identity(os.getenv("QDRANT_BASE_URL", "http://localhost:6333"))
     instruction = os.getenv("VECTOR_EMBEDDING_QUERY_INSTRUCTION")
