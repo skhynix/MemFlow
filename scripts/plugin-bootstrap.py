@@ -23,7 +23,7 @@ import time
 from pathlib import Path
 
 PYTHON_SELECTOR = "3.12"
-EXTRAS: tuple[str, ...] = ()
+EXTRAS = ("hybrid",)
 RECOVERY = (
     "Close affected Claude sessions, then uninstall/reinstall MemFlow to recreate "
     "plugin data. Retained catalog journals remain available."
@@ -163,6 +163,7 @@ def interpreter_record(
     script = (
         "import importlib.metadata,json,sys; "
         "import memflow,mcp,qdrant_client,httpx,yaml; "
+        "from memflow.plugin_sparse import get_model; get_model(); "
         "print(json.dumps({'python_version':sys.version.split()[0],"
         "'prefix':sys.prefix,'version':importlib.metadata.version('memflow')}))"
     )
@@ -301,9 +302,17 @@ def ensure(root: Path, data: Path, uv: str, deadline: float) -> None:
                 "--project",
                 str(source),
             ]
+            for extra in EXTRAS:
+                command.extend(["--extra", extra])
             run_child(
                 command, deadline=deadline, env=env, stage="Dependency installation"
             )
+        run_child(
+            [str(directory / "venv/bin/python"), "-I", "-m", "memflow.plugin_sparse"],
+            deadline=deadline,
+            env=env,
+            stage="BM25 resource preparation",
+        )
         actual = interpreter_record(root, directory, deadline)
         atomic_json(
             directory / "state.json", {**baseline, **actual, "state": "published"}

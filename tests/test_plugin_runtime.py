@@ -282,7 +282,11 @@ def test_publish_uses_final_environment_and_staged_source(layout, installer):
     bootstrap.ensure(root, data, "/path/uv", time.time() + 5)
     state = json.loads((directory / "state.json").read_text())
     assert state["state"] == "published"
-    command = installer.call_args.args[0]
+    installation, preparation = installer.call_args_list
+    command = installation.args[0]
+    assert command[command.index("--extra") + 1] == "hybrid"
+    assert preparation.args[0][-2:] == ["-m", "memflow.plugin_sparse"]
+    assert preparation.kwargs["env"] == installation.kwargs["env"]
     assert "--locked" in command and "--no-editable" in command
     assert "--no-default-groups" in command
     assert command[command.index("--project") + 1].startswith(str(data / "build-"))
@@ -290,12 +294,14 @@ def test_publish_uses_final_environment_and_staged_source(layout, installer):
     assert env["UV_PROJECT_ENVIRONMENT"] == str(directory / "venv")
     assert not (root / ".venv").exists()
     bootstrap.ensure(root, data, "/path/uv", time.time() + 5)
-    installer.assert_called_once()
+    assert installer.call_count == 2
 
 
-def test_failed_setup_can_retry_only_known_incomplete_state(layout, installer):
+@pytest.mark.parametrize("stage", ["dependencies", "bm25"])
+def test_failed_setup_can_retry_only_known_incomplete_state(layout, installer, stage):
     root, data, directory = layout
-    installer.side_effect = bootstrap.RuntimeFailure("install failed")
+    failure = bootstrap.RuntimeFailure("install failed")
+    installer.side_effect = failure if stage == "dependencies" else ["", failure]
     with pytest.raises(bootstrap.RuntimeFailure):
         bootstrap.ensure(root, data, "/path/uv", time.time() + 5)
     assert json.loads((directory / "state.json").read_text())["state"] == "incomplete"
@@ -334,7 +340,7 @@ def test_published_damage_never_synchronizes_in_place(layout, installer, monkeyp
     )
     with pytest.raises(bootstrap.RuntimeFailure, match="Published runtime is damaged"):
         bootstrap.ensure(root, data, "/path/uv", time.time() + 5)
-    installer.assert_called_once()
+    assert installer.call_count == 2
     assert json.loads((directory / "state.json").read_text())["state"] == "published"
 
 
@@ -348,7 +354,7 @@ def test_simultaneous_sessions_install_once(layout, installer):
         ]
         for future in futures:
             future.result(timeout=5)
-    installer.assert_called_once()
+    assert installer.call_count == 2
 
 
 def test_lock_wait_consumes_overall_deadline(layout, installer):
@@ -373,7 +379,7 @@ def test_new_runtime_identity_does_not_mutate_old_publication(layout, installer)
     assert (
         data / "runtimes" / new_id / bootstrap.platform_tag() / "state.json"
     ).exists()
-    assert installer.call_count == 2
+    assert installer.call_count == 4
 
 
 def test_timeout_terminates_provisioning_child(tmp_path):

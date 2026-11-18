@@ -16,9 +16,17 @@ file. Set the existing Qdrant URL, collection, embedding endpoint, model and
 vector dimensions. Then run:
 
 ```sh
-uv sync --locked
-uv run python -m memflow.remote_server --config /path/to/remote-server.json
+uv sync --locked --no-dev --extra hybrid
+uv run --locked --no-dev --extra hybrid python -m memflow.remote_server --config /path/to/remote-server.json
 ```
+
+Before listening, the server loads FastEmbed and verifies the fixed English
+stopwords for `Qdrant/bm25` under `<venv>/share/memflow/bm25`. Initial preparation
+needs write access there and HTTPS access to `huggingface.co`. Set
+`UV_SYSTEM_CERTS=true` to trust the system certificate roots for this download.
+Both plugin profiles prepare the same resources with the saved installation
+certificate setting. Warm startup reuses verified files. Searches load the model
+offline. Dependency and resource preparation applies to dense mode as well.
 
 The default listen address is `127.0.0.1:8000`. `/mcp` serves MCP and `/bundles`
 serves complete stored bundle JSON. Use a trusted internal network or a reverse

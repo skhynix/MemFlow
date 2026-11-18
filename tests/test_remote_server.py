@@ -24,7 +24,8 @@ from tests.test_mcp_server import _skill_record
 
 
 @pytest.fixture
-def settings():
+def settings(monkeypatch):
+    monkeypatch.setattr("memflow.remote_server.prepare_model", Mock())
     return RemoteSettings(
         PluginSettings.from_values(
             {
@@ -53,6 +54,14 @@ def backend(monkeypatch):
 
 def call(server, name, arguments=None):
     return asyncio.run(server.call_tool(name, arguments or {}))
+
+
+def test_server_requires_prepared_resources_before_serving(settings, monkeypatch):
+    prepare = Mock(side_effect=RuntimeError("BM25 preparation failed"))
+    monkeypatch.setattr("memflow.remote_server.prepare_model", prepare)
+    with pytest.raises(RuntimeError, match="preparation failed"):
+        create_server(settings)
+    prepare.assert_called_once_with()
 
 
 def test_remote_tools_exclude_writes_and_native_catalog(settings):

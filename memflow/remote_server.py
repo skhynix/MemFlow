@@ -31,6 +31,7 @@ from memflow.plugin_services import (
     create_plugin_manager,
     service_status,
 )
+from memflow.plugin_sparse import prepare_model
 from memflow.skill_context import (
     CatalogRenderer,
     SkillContextRequest,
@@ -179,6 +180,7 @@ async def _bounded(call: Callable, seconds: float, slots: threading.BoundedSemap
 def create_server(settings: RemoteSettings) -> FastMCP:
     settings.validate()
     configure_plugin_logging()
+    prepare_model()
     slots = threading.BoundedSemaphore(settings.max_backend_workers)
     server = FastMCP(
         "memflow",
