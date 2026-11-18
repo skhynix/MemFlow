@@ -117,6 +117,23 @@ above.
 For detailed instructions, see
 [skill_reason_bench/README.md](skill_reason_bench/README.md).
 
+### `skill_feed_bench` - SkillFeed (personalized routing, A/B 2 conditions)
+
+The `skill_feed_bench` subdirectory evaluates **MemFlow retrieval alone** on
+SkillFeed's counterfactual benchmark: the same task with different user
+constraints flips the gold skill, and 58 of the 77 counterfactual samples
+share one task description with a different-gold twin — so the subset
+measures exactly what query-text-only retrieval (dense and rerank alike)
+cannot decide. Its main output is the dense / +rerank comparison; a
+follow-up change layers memory-augmented conditions on top.
+
+- **Location**: `benchmark/skill_feed_bench/`
+- **Source**: HuggingFace dataset `ggotlogg/SkillFeed` (MIT)
+- **Data shape**: one `test.jsonl` (329 samples) whose embedded full skill
+  bodies reconstruct the 1,270-skill corpus; no separate corpus file needed
+
+For detailed instructions, see [skill_feed_bench/README.md](skill_feed_bench/README.md).
+
 ## Installation
 
 Install the optional plotting dependencies:
@@ -124,12 +141,16 @@ Install the optional plotting dependencies:
 ```bash
 uv sync --extra benchmark
 
-# Install SkillRet data (requires git-lfs); all installs the same dataset.
+# Install SkillRet data (requires git-lfs).
 uv run benchmark/install_benchmark.py skill_ret_bench
+# "all" installs SkillRet + SkillFeed (SkillReason keeps its own downloader).
 uv run benchmark/install_benchmark.py all --commit-hash-skillret <hash>
 
 # SkillReason uses its separate downloader.
 uv run benchmark/skill_reason_bench/download_data.py
+
+# SkillFeed downloads one JSONL over plain HTTPS (no git-lfs).
+uv run benchmark/install_benchmark.py skill_feed_bench
 
 # Plot existing SkillReason results without repeating retrieval.
 uv run --extra benchmark benchmark/skill_reason_bench/plot_recall_curves.py \
