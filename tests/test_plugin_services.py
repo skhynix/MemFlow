@@ -3,6 +3,8 @@
 
 """Plugin service policies, including zero read-path provisioning calls."""
 
+import asyncio
+import json
 from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
@@ -208,15 +210,35 @@ def test_manager_reuses_checked_collection_schema(settings, services, named, ope
     assert_no_mutation(client)
 
 
+def test_dense_mode_retains_existing_multivector_reads(settings, services):
+    client, _, _ = services
+    params = client.get_collection.return_value.config.params
+    params.vectors = {
+        "dense": models.VectorParams(
+            size=3,
+            distance="Cosine",
+            multivector_config=models.MultiVectorConfig(comparator="max_sim"),
+        )
+    }
+    assert create_plugin_manager(settings, operation="sync").search_skills("task") == []
+    params.sparse_vectors = {"sparse": models.SparseVectorParams(modifier="idf")}
+    assert create_plugin_manager(settings).search_skills("task") == []
+    with pytest.raises(ServiceError, match="compatible dense or BM25 hybrid"):
+        create_plugin_manager(settings, operation="sync")
+    assert_no_mutation(client)
+
+
 @pytest.mark.parametrize("sparse_name", ["sparse", "other_sparse"])
-def test_sparse_schema_can_be_read_but_never_written(settings, services, sparse_name):
+def test_incompatible_sparse_schema_is_read_only_in_dense_mode(
+    settings, services, sparse_name
+):
     client, _, _ = services
     params = client.get_collection.return_value.config.params
     params.vectors = {"dense": models.VectorParams(size=3, distance="Cosine")}
     params.sparse_vectors = {sparse_name: models.SparseVectorParams()}
     assert create_plugin_manager(settings).search_skills("task") == []
     for operation in ("add", "sync"):
-        with pytest.raises(ServiceError, match="dense-only"):
+        with pytest.raises(ServiceError, match="compatible dense or BM25 hybrid"):
             create_plugin_manager(settings, operation=operation)
     assert_no_mutation(client)
 
@@ -481,3 +503,220 @@ def test_plugin_retries_tei_context_error(settings):
         client.return_value.__enter__.return_value.post.side_effect = post
         assert store._compute_emb("x" * 33000) == [1.0] * settings.embedding_dimensions
     assert lengths == [33000, 31350]
+
+
+@pytest.mark.parametrize(
+    "transport,prefix", [("hook", "CLAUDE_PLUGIN_OPTION_"), ("mcp", "MEMFLOW_PLUGIN_")]
+)
+def test_search_mode_transports(values, transport, prefix):
+    env = {prefix + key.upper(): value for key, value in values.items()}
+    env[prefix + "SEARCH_MODE"] = "hybrid"
+    assert PluginSettings.from_environment(transport, env).search_mode == "hybrid"
+    env[prefix + "SEARCH_MODE"] = "invalid"
+    with pytest.raises(ConfigurationError, match="search_mode"):
+        PluginSettings.from_environment(transport, env)
+    del env[prefix + "SEARCH_MODE"]
+    env["MEMFLOW_HYBRID_SEARCH_ENABLED"] = "on"
+    assert PluginSettings.from_environment(transport, env).search_mode == "dense"
+
+
+@pytest.mark.parametrize("mode", ["sparse", "HYBRID", "", True, None])
+def test_search_mode_rejects_unknown_values(values, mode):
+    with pytest.raises(ConfigurationError, match="search_mode"):
+        PluginSettings.from_values({**values, "search_mode": mode})
+
+
+def hybrid_schema(client):
+    params = client.get_collection.return_value.config.params
+    params.vectors = {"dense": models.VectorParams(size=3, distance="Cosine")}
+    params.sparse_vectors = {"sparse": models.SparseVectorParams(modifier="idf")}
+    return params
+
+
+@pytest.mark.parametrize(
+    "prompt,indices,score,score_kind",
+    [
+        ("the", [], 0.6, "dense_cosine_similarity"),
+        ("deploy", [7], 1.0, "hybrid_retrieval_score"),
+    ],
+)
+def test_hybrid_score_kind_matches_query_in_both_plugins(
+    values, services, tmp_path, monkeypatch, prompt, indices, score, score_kind
+):
+    from memflow.claude_hook import run_hook
+    from memflow.remote_server import RemoteSettings, create_server
+    from tests.test_claude_hook import _catalog_config_path, _hook_input
+    from tests.test_mcp_server import _skill_record
+
+    client, requests, _ = services
+    hybrid_schema(client)
+    record = _skill_record()
+    client.query_points.return_value.points = [
+        SimpleNamespace(id=record.id, payload=vars(record), score=0.6)
+    ]
+    model = MagicMock()
+    model.query_embed.return_value = [
+        SimpleNamespace(indices=indices, values=[1.0] * len(indices))
+    ]
+    monkeypatch.setattr("memflow.plugin_services.get_model", lambda: model)
+    monkeypatch.setattr("memflow.remote_server.prepare_model", lambda: None)
+    values["search_mode"] = "hybrid"
+    for key, value in values.items():
+        monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_" + key.upper(), value)
+    monkeypatch.setenv("CLAUDE_PLUGIN_OPTION_DEBUG", "true")
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path))
+    retrieval = {"include_cwd_in_query": False}
+    config = _catalog_config_path(tmp_path, retrieval=retrieval)
+    run_hook(_hook_input(prompt), config_path=config)
+    log = next((tmp_path / "memflow/debug").glob("*.jsonl"))
+    catalog = json.loads(log.read_text().splitlines()[-1])
+
+    server = create_server(
+        RemoteSettings(PluginSettings.from_values(values), retrieval=retrieval)
+    )
+    response = asyncio.run(
+        server.call_tool("retrieve_context", {"prompt": prompt, "include_scores": True})
+    )
+    row = json.loads(response[0].text)["skills"][0]
+    assert catalog["skills"][0]["score"] == row["score"] == score
+    assert catalog["score_kind"] == row["score_kind"] == score_kind
+    assert (
+        model.query_embed.call_count
+        == client.query_points.call_count
+        == len(requests)
+        == 2
+    )
+
+
+@pytest.mark.parametrize("mode", ["dense", "hybrid"])
+@pytest.mark.parametrize("operation", ["add", "sync"])
+def test_hybrid_writes_both_vectors_in_either_search_mode(
+    settings, services, mode, operation
+):
+    from memflow.models import SkillRecord
+
+    client, _, _ = services
+    hybrid_schema(client)
+    client.upsert.return_value = SimpleNamespace(status="completed")
+    model = MagicMock()
+    model.embed.return_value = [SimpleNamespace(indices=[7], values=[1.5])]
+    with patch("memflow.plugin_services.get_model", return_value=model):
+        manager = create_plugin_manager(
+            replace(settings, search_mode=mode), operation=operation
+        )
+        manager.add(SkillRecord(title="deploy", content="deployment procedure"))
+    vectors = client.upsert.call_args.kwargs["points"][0].vector
+    assert set(vectors) == {"dense", "sparse"}
+    assert vectors["sparse"].indices == [7]
+    assert vectors["sparse"].values == [1.5]
+    if operation == "sync":
+        client.create_collection.assert_not_called()
+        client.create_payload_index.assert_not_called()
+
+
+@pytest.mark.parametrize("operation", ["read", "add", "sync"])
+def test_hybrid_rejects_dense_collection_without_fallback(
+    settings, services, operation
+):
+    client, _, _ = services
+    with pytest.raises(ServiceError) as caught:
+        create_plugin_manager(
+            replace(settings, search_mode="hybrid"), operation=operation
+        )
+    assert caught.value.code == "hybrid_schema_required"
+    client.query_points.assert_not_called()
+    assert_no_mutation(client)
+
+
+@pytest.mark.parametrize("initially_exists", [True, False])
+def test_add_reports_schema_changed_before_provisioning(
+    settings, services, initially_exists
+):
+    client, _, _ = services
+    dense = client.get_collection.return_value
+    hybrid = SimpleNamespace(
+        config=SimpleNamespace(
+            params=SimpleNamespace(
+                vectors={"dense": models.VectorParams(size=3, distance="Cosine")},
+                sparse_vectors={"sparse": models.SparseVectorParams(modifier="idf")},
+            )
+        )
+    )
+    client.collection_exists.side_effect = [initially_exists, True]
+    client.get_collection.side_effect = [hybrid, dense] if initially_exists else [dense]
+    with pytest.raises(ServiceError, match="Select dense mode") as error:
+        create_plugin_manager(replace(settings, search_mode="hybrid"), operation="add")
+    assert error.value.code == "hybrid_schema_required"
+    assert_no_mutation(client)
+
+
+@pytest.mark.parametrize("mode", ["dense", "hybrid"])
+def test_missing_collection_uses_selected_schema_only_on_add(settings, services, mode):
+    client, _, _ = services
+    client.collection_exists.return_value = False
+    settings = replace(settings, search_mode=mode)
+    assert create_plugin_manager(settings) is None
+    assert_no_mutation(client)
+    with patch("memflow.plugin_services.get_model"):
+        create_plugin_manager(settings, operation="add")
+    schema = client.create_collection.call_args.kwargs
+    if mode == "hybrid":
+        assert set(schema["vectors_config"]) == {"dense"}
+        assert schema["sparse_vectors_config"]["sparse"].modifier == "idf"
+    else:
+        assert schema["sparse_vectors_config"] is None
+
+
+@pytest.mark.parametrize("extra", ["dense", "sparse"])
+def test_hybrid_writes_protect_other_named_vectors(settings, services, extra):
+    client, _, _ = services
+    params = hybrid_schema(client)
+    if extra == "dense":
+        params.vectors["other"] = models.VectorParams(size=3, distance="Cosine")
+    else:
+        params.sparse_vectors["other"] = models.SparseVectorParams()
+    with pytest.raises(ServiceError) as caught:
+        create_plugin_manager(replace(settings, search_mode="hybrid"), operation="sync")
+    assert caught.value.code == "read_only_schema"
+    assert_no_mutation(client)
+
+
+def test_hybrid_manager_ignores_ambient_tuning(settings, services, monkeypatch):
+    client, _, _ = services
+    hybrid_schema(client)
+    for key in (
+        "MEMFLOW_HYBRID_RRF_K",
+        "MEMFLOW_HYBRID_RRF_WEIGHTS",
+        "MEMFLOW_HYBRID_DENSE_SEARCH_TOP_K",
+        "MEMFLOW_HYBRID_SPARSE_SEARCH_TOP_K",
+        "MEMFLOW_HYBRID_RRF_TOP_K",
+        "QDRANT_SPARSE_MODEL",
+        "FASTEMBED_CACHE_PATH",
+    ):
+        monkeypatch.setenv(key, "secret")
+    monkeypatch.setenv("MEMFLOW_RERANKER_PIPELINE", "ce_llm")
+    model = MagicMock()
+    model.query_embed.return_value = [SimpleNamespace(indices=[7], values=[1.0])]
+    with patch("memflow.plugin_services.get_model", return_value=model):
+        manager = create_plugin_manager(replace(settings, search_mode="hybrid"))
+        assert manager.search_skills("deploy", top_k=20) == []
+    kwargs = client.query_points.call_args.kwargs
+    assert client.query_points.call_count == 1
+    assert kwargs["limit"] == 100
+    assert kwargs["query"].rrf.weights == [0.6, 0.4]
+    assert kwargs["query"].rrf.k == 60
+    assert [p.limit for p in kwargs["prefetch"]] == [200, 200]
+    assert manager._reranker_pipeline == "none"
+    assert_no_mutation(client)
+
+
+def test_sparse_resource_failure_prevents_provisioning(settings, services):
+    client, _, _ = services
+    client.collection_exists.return_value = False
+    with patch("memflow.plugin_services.get_model", side_effect=RuntimeError("secret")):
+        with pytest.raises(ServiceError) as caught:
+            create_plugin_manager(
+                replace(settings, search_mode="hybrid"), operation="add"
+            )
+    assert "secret" not in str(caught.value)
+    assert_no_mutation(client)

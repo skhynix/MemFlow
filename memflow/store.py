@@ -1530,7 +1530,9 @@ class QdrantStore(VectorStore):
                 scores = [s / top for s in scores]
 
         return [
-            SearchResult(skill=self._point_to_skill(p), score=score)
+            SearchResult(
+                skill=self._point_to_skill(p), score=score, rrf_fused=mode == "hybrid"
+            )
             for p, score in zip(response.points, scores)
         ]
 

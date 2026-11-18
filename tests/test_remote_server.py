@@ -423,6 +423,17 @@ def test_central_config_is_explicit_and_validated(tmp_path, settings, monkeypatc
     parsed = RemoteSettings.from_file(path)
     assert parsed.backend == settings.backend
     assert parsed.max_backend_workers == 2
+    for mode in ("dense", "hybrid", "invalid"):
+        path.write_text(
+            json.dumps(
+                {**values, "backend": {**values["backend"], "search_mode": mode}}
+            )
+        )
+        if mode == "invalid":
+            with pytest.raises(ConfigurationError):
+                RemoteSettings.from_file(path)
+        else:
+            assert RemoteSettings.from_file(path).backend.search_mode == mode
     assert parsed.catalog_config()["retrieval"]["candidate_k"] == 20
     for key, bad in [
         ("retrieval", {"user_id": "default"}),
@@ -496,7 +507,8 @@ def test_helper_transport_initializes_and_calls_once_without_listing(
             )
 
     result = asyncio.run(scenario())
-    output, metadata = validate_catalog_response(result, scores)
+    output, metadata, score_kind = validate_catalog_response(result, scores)
+    assert score_kind == "dense_cosine_similarity"
     assert "commit-craft" in output["hookSpecificOutput"]["additionalContext"]
     assert (metadata is not None) is scores
     assert [row["method"] for row in trace] == [

@@ -48,7 +48,7 @@ workflow and installed-cache checks.
 Both plugins offer opt-in `debug` logging through `/plugin configure`. Logs use
 `$XDG_STATE_HOME/memflow/debug` or `~/.local/state/memflow/debug` and persist until
 you delete them. Run `uv run scripts/analyze-debug-log.py` from the installed
-plugin root to inspect each prompt's emitted skills, dense similarity scores and
+plugin root to inspect each prompt's emitted skills, retrieval scores and
 later `read_skill` requests. Requests are observations, not proof of successful
 execution or actual skill use. See [debug configuration and semantics](docs/remote-mcp.md#local-debug-logs).
 
@@ -76,6 +76,7 @@ settings are shared across your projects.
 | Record local debug logs | Defaults to off. Save full prompts, emitted catalogs and read requests locally until manually deleted |
 | Qdrant URL | Existing HTTP(S) service endpoint |
 | Collection | Defaults to `memflow_skills` |
+| Search mode | `search_mode` accepts `dense` (default) or `hybrid` |
 | Qdrant API key | Optional; leave empty for unauthenticated access |
 | Embedding API base URL | OpenAI-compatible base URL; MemFlow appends `/embeddings` |
 | Embedding model | Model identifier served by your endpoint |
@@ -87,6 +88,10 @@ URLs cannot embed credentials or query strings. Use `/plugin configure` to selec
 MemFlow and edit these settings. Credentials stay in Claude-managed configuration
 and process memory. The plugin does not read `.env` or inherit SDK connection,
 hybrid, or reranker tuning variables. No `/memflow-local:setup` command is required.
+
+Both modes install FastEmbed and prepare the English stopwords for
+`Qdrant/bm25` under `<venv>/share/memflow/bm25`. Initial setup needs HTTPS
+access to `huggingface.co`. Warm runtimes validate and reuse the local files.
 
 Start a fresh Claude session after installation. Both the startup hook and MCP
 launcher ensure the runtime is ready before using it, with an installation lock
@@ -100,8 +105,8 @@ alone may not reconnect it. **Runtime ready and MCP connected are separate state
 If your network uses a corporate certificate authority already trusted by the
 operating system, enable **Use system certificates during installation** in
 MemFlow's `/plugin configure` form. Then start a fresh session with the ordinary
-`claude` command. The saved choice covers Python downloads and dependency
-installation during first setup, updates that need a new runtime, and explicit
+`claude` command. The saved choice covers Python, dependencies and the fixed BM25 stopword
+download during first setup, updates that need a new runtime, and explicit
 `/memflow-local:status --repair`. A prepared runtime needs no download settings.
 
 The option defaults to off, retaining uv's bundled certificate roots. When on,
@@ -214,13 +219,28 @@ output is withheld because it can contain URLs or credentials.
 | Authentication failure or timeout | Check the indicated service and Claude-managed credentials |
 | Missing collection | Import a skill with an explicit `add` |
 | Incompatible dense schema | Select a compatible collection with the configured dimension |
-| Read-only sparse schema | Read existing dense vectors, or choose a separate dense-only collection for add/sync |
+| Hybrid schema required | Select dense mode or add skills to a new hybrid collection |
+| Read-only schema | Use a separate collection for writes when extra or incompatible vector fields exist |
 | No retrieval result | Check list/status, then retrieval thresholds and the metadata-only hook log |
 
-The plugin uses dense retrieval and supports unnamed dense vectors or a named
-`dense` vector, including dense reads from collections that also have sparse
-vectors. Writes require a dense-only cosine collection with the configured
-vector size. Embeddings longer than that size use the library's truncation and
+Search mode selects retrieval. The collection schema determines which vectors
+local add and sync write. All supported dense vectors use cosine distance and
+the configured dimensions.
+
+| Search mode | Collection schema | Retrieval | Local add or sync |
+| --- | --- | --- | --- |
+| `dense` | Unnamed dense or named `dense` | Dense | Dense vector |
+| `dense` | Named `dense` and IDF-modified `sparse` | Dense | Both vectors |
+| `hybrid` | Named `dense` and IDF-modified `sparse` | Weighted reciprocal rank fusion | Both vectors |
+| `hybrid` | Dense only | Configuration error | Rejected before writing |
+
+Only explicit add creates a collection or indexes, using the selected mode for
+new collections. Missing collections give empty reads and sync requires an
+existing collection. Select a new collection and import explicitly to adopt
+hybrid storage. Hybrid writes require a single dense vector per skill. Extra vector fields
+protect the collection from plugin writes.
+
+Embeddings longer than the configured size use the library's truncation and
 L2-normalization rule; short, invalid, or zero vectors fail. Import and sync never
 report success with a fallback hash or zero embedding.
 Embedding status reports the original `source_dimensions`, effective
@@ -241,13 +261,20 @@ installer fields are not plugin project settings.
 
 ```json
 {
-  "retrieval": {"top_k": 3, "min_score": 0.2, "timeout_ms": 2000},
+  "retrieval": {"top_k": 3, "candidate_k": 20, "min_score": 0.2, "timeout_ms": 2000},
   "claude": {
     "reread_after_compaction": true,
     "session_dedupe": {"rollout": "off"}
   }
 }
 ```
+
+In either mode, `candidate_k` defaults to 20 and `top_k` defaults to 3, capped by
+the local `max_top_k` (5 by default). Filtering, deduplication and rendering
+budgets can reduce the final catalog. `min_score` defaults to 0.2. Dense search
+uses cosine similarity. Hybrid fusion normalizes each score by the best fused
+score for that query. A query with no BM25 terms uses the SDK dense path and
+raw cosine scores. The threshold uses the returned score directly.
 
 Relative log and state paths resolve from the session project, never the plugin
 cache. The default hook log is `.memflow/logs/skill_context_hook.jsonl`; session
@@ -350,8 +377,8 @@ The Python library retains environment-based configuration and optional hybrid
 search. [.env.example](.env.example) is for SDK and benchmark use only. Explicit
 constructor arguments override the environment. `MemFlow(store=store,
 use_env=False)` uses an injected store; `hybrid_search=False` selects dense retrieval
-and `rerank=False` disables reranking independently. The plugin selects both
-policies and ignores inherited hybrid and reranker configuration.
+and `rerank=False` disables reranking independently. The plugin explicitly selects its search mode
+and disables reranking.
 For explicit hybrid retrieval, pass `hybrid_search=True` and
 `hybrid_config=HybridSearchConfig()` to use SDK tuning defaults independently
 of environment variables. Omitting `hybrid_config` retains SDK environment tuning.
@@ -363,8 +390,7 @@ SDK policy.
 `add` accepts one `SkillRecord` or a list, and async operations remain available.
 Records and searches use `kind="skill"`. File indexing uses `add_skill(path)` and
 `sync_skill(path_or_id)`. The library's `get_skill` accepts an ID, title, or name;
-plugin `read_skill` requires an exact ID. The plugin's stricter existing-record
-sync and dense-only write policy do not remove optional SDK capabilities.
+plugin `read_skill` requires an exact ID. Plugin sync requires an existing record.
 
 ### Optional SDK reranking
 

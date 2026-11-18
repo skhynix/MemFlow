@@ -47,9 +47,13 @@ inside `backend`. Keep the config file private. The service reads its explicit
 JSON configuration; it does not load project `.env` files or inspect client
 paths. `cwd` received with a prompt is only optional query text.
 
-The service uses the existing dense retrieval policy and compact catalog
-renderer. `retrieval` sets `candidate_k`, `top_k`, `min_score` and
-`include_cwd_in_query`. `rendering` sets `max_chars`, `hard_max_chars` and
+Set `backend.search_mode` to `dense` (default) or `hybrid` in the server JSON.
+This setting applies to all remote clients. Both modes use the compact catalog
+renderer with reranking disabled. `retrieval` sets `candidate_k`, `top_k`, `min_score` and
+`include_cwd_in_query`. The defaults return up to 3 skills from 20 candidates,
+with a minimum score of 0.2. Hybrid fusion scores are relative to the top fused
+score for each query. Dense retrieval, including a query with no BM25 terms,
+uses cosine similarity. `rendering` sets `max_chars`, `hard_max_chars` and
 `max_chars_per_skill`. It searches without a user filter. A retrieval error or
 response deadline returns an empty hook result so the user's turn continues.
 
@@ -77,8 +81,9 @@ operations are not remote service APIs.
 
 Changing the embedding model requires an appropriate new collection and explicit
 re-import, even if dimensions match. Dense reads support unnamed vectors or the
-named `dense` vector. As in the local plugin, writes through local management
-require a compatible dense-only cosine collection.
+named `dense` vector. Hybrid retrieval requires a named cosine `dense` vector of the configured size
+and an IDF-modified `sparse` vector. A local writer updates both on a compatible
+hybrid collection even when it searches in dense mode.
 
 ## Install one plugin
 
@@ -164,8 +169,9 @@ to observe a `read_skill` invocation.
 
 Logs contain full prompts, host session and prompt IDs, the exact emitted
 `retrieved_skills_catalog_v1` text, emitted skill IDs/names/order/scores, and
-`PreToolUse` read requests. Scores are dense cosine similarities, not relevance
-probabilities. Local observations happen after rendering limits and session
+`PreToolUse` read requests. The analyzer labels fused scores as hybrid retrieval
+scores. A query with no BM25 terms is labeled as dense cosine similarity even
+in hybrid mode. Local observations happen after rendering limits and session
 dedupe. Inline `selected_skills_xml_v1` keeps its normal model output but logs
 only a `catalog_unavailable` marker, never its body-bearing text.
 
@@ -227,7 +233,10 @@ available records contain no matching observed call, not that no call occurred.
 Upgrade remote servers and plugins to 0.3.0 together. The 0.2.0 native hook
 response is incompatible with the 0.3.0 command helper. `retrieve_context(prompt,
 cwd="", include_scores=False)` returns one MCP text JSON envelope containing
-`hook_output`, plus emitted `skills` metadata only when requested. The helper
+`hook_output`, plus emitted `skills` metadata only when requested. In hybrid
+mode each row's `score_kind` is `hybrid_retrieval_score` for RRF fusion or
+`dense_cosine_similarity` when the query has no BM25 terms. Dense mode omits
+the field. Update the helper and analyzer together with the server. The helper
 uses its local debug setting for `include_scores` and never forwards scores to
 Claude. Invalid optional metadata preserves valid context and is marked
 incomplete. The helper performs MCP initialization and one typed tool request,
@@ -386,8 +395,10 @@ uv run pytest -q tests/test_remote_integration.py tests/test_optional_files_inte
 
 The remote integration test creates and removes only unique test collections,
 uses actual embedding requests, and checks discovery, exact-ID download, restored
-files, executable use, cleanup and missing-collection non-provisioning. The stdio
-regression uses real Qdrant with deterministic embedding vectors. Keep those two
+files, executable use, cleanup and missing-collection non-provisioning. Both search modes run through the HTTP service. The stdio
+regression uses real Qdrant with deterministic embedding vectors and exercises
+local add, dense-mode sync to a hybrid collection, local hook selection, and
+remote retrieval with orthogonal and tokenless queries. Keep those two
 evidence types distinct.
 
 Release validation also requires a native check on each supported non-Linux-x86_64

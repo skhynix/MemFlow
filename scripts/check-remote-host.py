@@ -78,6 +78,25 @@ def decode_objects(value):
             yield from decode_objects(parsed)
 
 
+def fixture_manager(settings, store, search):
+    """Keep product policy selection and replace only Qdrant access."""
+    from unittest.mock import patch
+
+    from memflow import plugin_services
+
+    store.supports_hybrid = True
+    store.search_hybrid = search
+    with (
+        patch.object(
+            plugin_services,
+            "_inspect_collection",
+            return_value=({"readable": True, "writable": True, "state": "ready"}, None),
+        ),
+        patch.object(plugin_services, "_PluginStore", return_value=store),
+    ):
+        return plugin_services.create_plugin_manager(settings)
+
+
 def serve(port):
     from dataclasses import replace
     from types import SimpleNamespace
@@ -85,7 +104,6 @@ def serve(port):
     from starlette.responses import JSONResponse, StreamingResponse
 
     import memflow.remote_server as product
-    from memflow.manager import MemFlow
     from memflow.models import SearchResult
     from memflow.plugin_config import PluginSettings
     from memflow.skills import load_skill
@@ -126,23 +144,22 @@ def serve(port):
         store.add(replace(record, id="probe:" + case))
 
     def search(query, **kwargs):
+        assert kwargs["mode"] == "hybrid"
         match = re.search(r"case=([a-z_]+)", query)
         case = match.group(1) if match else "success"
         log("server-events.jsonl", {"event": "search", "case": case})
         if case == "search_error":
             raise RuntimeError("Fixture retrieval failure")
         return (
-            [SearchResult(skill=store.get("probe:" + case), score=0.9)]
+            [SearchResult(skill=store.get("probe:" + case), score=0.9, rrf_fused=True)]
             if case in cases
             else []
         )
 
-    store.search = search
-    manager = MemFlow(store=store, use_env=False)
-    product.create_plugin_manager = lambda settings: manager
     settings = product.RemoteSettings(
         PluginSettings.from_values(
             {
+                "search_mode": "hybrid",
                 "qdrant_url": "http://unused",
                 "embedding_base_url": "http://unused/v1",
                 "embedding_model": "fixture",
@@ -151,6 +168,8 @@ def serve(port):
         ),
         port=port,
     )
+    manager = fixture_manager(settings.backend, store, search)
+    product.create_plugin_manager = lambda settings: manager
     mcp = product.create_server(settings)
     route = next(
         route for route in mcp._custom_starlette_routes if route.path == "/bundles"
@@ -943,7 +962,7 @@ def check_local_namespace(port):
     assert "mcp__plugin_memflow-local_memflow__read_skill" in requests[0]["tool_names"]
     assert "mcp__plugin_memflow_memflow__read_skill" not in requests[0]["tool_names"]
     assert any(
-        value.get("configuration") == "valid"
+        value.get("configuration") == "valid" and value.get("search_mode") == "hybrid"
         for value in decode_objects(requests[-1]["messages"])
     ), "Local MCP did not receive its saved configuration"
     print("local plugin namespace and saved configuration completed", flush=True)
@@ -1017,6 +1036,8 @@ def check_marketplace_installation(port, *, system_certs=False):
             "--config",
             "qdrant_url=http://127.0.0.1:1",
             "--config",
+            "search_mode=hybrid",
+            "--config",
             "embedding_base_url=http://127.0.0.1:1/v1",
             "--config",
             "embedding_model=fixture",
@@ -1078,11 +1099,11 @@ def check_marketplace_installation(port, *, system_certs=False):
     print("Git marketplace installation roots verified", flush=True)
 
 
-def local_backend():
+def local_backend(transport):
     from dataclasses import replace
 
-    from memflow.manager import MemFlow
     from memflow.models import SearchResult
+    from memflow.plugin_config import PluginSettings
     from memflow.skills import load_skill
     from tests.fakes import FakeSkillStore
 
@@ -1094,13 +1115,15 @@ def local_backend():
     store.add(record)
 
     def search(query, **kwargs):
+        assert kwargs["mode"] == "hybrid"
         log("local-searches.jsonl", {"case": case, "query": query})
         if case == "local_error":
             raise RuntimeError("Fixture retrieval failure")
-        return [] if case == "local_empty" else [SearchResult(record, 0.9)]
+        return (
+            [] if case == "local_empty" else [SearchResult(record, 0.9, rrf_fused=True)]
+        )
 
-    store.search = search
-    return MemFlow(store=store, use_env=False)
+    return fixture_manager(PluginSettings.from_environment(transport), store, search)
 
 
 def local_fixture(mcp_mode, plugin_root):
@@ -1108,12 +1131,12 @@ def local_fixture(mcp_mode, plugin_root):
     if mcp_mode:
         import memflow.mcp_server as product
 
-        product._get_manager = local_backend
+        product._get_manager = lambda: local_backend("mcp")
         product.main()
     else:
         from memflow.claude_hook import main
 
-        main([], manager_factory=lambda _: local_backend())
+        main([], manager_factory=lambda _: local_backend("hook"))
 
 
 def mcp():
@@ -1203,6 +1226,8 @@ def verify_debug():
             else:
                 catalog = next(row for row in observed if row["event"] == "catalog")
                 assert catalog["text"] == output and catalog["metadata_complete"], case
+                if catalog["skills"]:
+                    assert catalog["score_kind"] == "hybrid_retrieval_score", case
             assert (
                 next(row for row in observed if row["event"] == "prompt")["prompt"]
                 == host["prompt"]

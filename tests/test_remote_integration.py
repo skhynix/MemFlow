@@ -42,10 +42,18 @@ pytestmark = pytest.mark.skipif(
 )
 
 
-def test_remote_live_retrieval_read_restore_and_no_provisioning(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mode", ["dense", "hybrid"])
+def test_remote_live_retrieval_read_restore_and_no_provisioning(
+    tmp_path, monkeypatch, mode
+):
+    if mode == "hybrid":
+        from memflow.plugin_sparse import prepare_model
+
+        prepare_model()
     collection = "remote_flow_" + uuid.uuid4().hex
     missing = "remote_missing_" + uuid.uuid4().hex
     values = {
+        "search_mode": mode,
         "qdrant_url": os.environ["MEMFLOW_TEST_QDRANT_URL"],
         "qdrant_collection": collection,
         "embedding_base_url": os.environ["MEMFLOW_TEST_EMBEDDING_URL"],
@@ -134,12 +142,18 @@ def test_remote_live_retrieval_read_restore_and_no_provisioning(tmp_path, monkey
                     catalog = await session.call_tool(
                         "retrieve_context",
                         {
-                            "prompt": "Check a release using the bundled reference and executable script"
+                            "include_scores": True,
+                            "prompt": "Check a release using the bundled reference and executable script",
                         },
                     )
-                    catalog_text = json.loads(catalog.content[0].text)["hook_output"][
-                        "hookSpecificOutput"
-                    ]["additionalContext"]
+                    from memflow.remote_client import validate_catalog_response
+
+                    output, rows, score_kind = validate_catalog_response(catalog, True)
+                    assert rows[0]["id"] == record.id
+                    if mode == "hybrid":
+                        assert rows[0]["score"] == pytest.approx(1.0)
+                        assert score_kind == "hybrid_retrieval_score"
+                    catalog_text = output["hookSpecificOutput"]["additionalContext"]
                     assert record.id in catalog_text
                     assert "REMOTE_BODY_ONLY" not in catalog_text
                     assert "REMOTE_REFERENCE_OK" not in catalog_text

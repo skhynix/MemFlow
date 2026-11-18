@@ -260,7 +260,11 @@ def create_server(settings: RemoteSettings) -> FastMCP:
             }
         result = {"hook_output": hook_output}
         if include_scores:
-            result["skills"] = rendered_metadata(rendered.skills)
+            rows, score_kind = rendered_metadata(rendered.skills)
+            if settings.backend.search_mode == "hybrid":
+                for row in rows:
+                    row["score_kind"] = score_kind
+            result["skills"] = rows
         return result
 
     @server.tool(annotations=readonly, structured_output=False)

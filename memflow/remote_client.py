@@ -30,7 +30,13 @@ import httpx
 
 from memflow.claude_hook import RetrievalTimeoutError, retrieval_timeout
 from memflow.claude_session_state import ClaudeSessionStateStore
-from memflow.debug_log import Observer, diagnostic, valid_skills
+from memflow.debug_log import (
+    DENSE_SCORE,
+    HYBRID_SCORE,
+    Observer,
+    diagnostic,
+    valid_skills,
+)
 from memflow.plugin_config import _url
 from memflow.skill_files import restore_bundle
 
@@ -111,7 +117,9 @@ def retrieve_response(base_url: str, prompt: str, cwd: str, include_scores: bool
     return CallToolResult.model_validate_json(result.stdout)
 
 
-def validate_catalog_response(result, include_scores: bool) -> tuple[dict, list | None]:
+def validate_catalog_response(
+    result, include_scores: bool
+) -> tuple[dict, list | None, str]:
     if result.isError or len(result.content) != 1 or result.content[0].type != "text":
         raise ValueError("Invalid MCP catalog response")
     envelope = json.loads(result.content[0].text)
@@ -136,9 +144,15 @@ def validate_catalog_response(result, include_scores: bool) -> tuple[dict, list 
             raise ValueError("Invalid hook output")
         text = specific["additionalContext"]
     if not include_scores:
-        return output, None
+        return output, None, DENSE_SCORE
     rows = envelope.get("skills")
     valid = valid_skills(rows)
+    score_kind = DENSE_SCORE
+    if valid and rows:
+        score_kind = rows[0].get("score_kind", DENSE_SCORE)
+        valid = score_kind in (DENSE_SCORE, HYBRID_SCORE) and all(
+            row.get("score_kind", DENSE_SCORE) == score_kind for row in rows
+        )
     if valid:
         # Metadata must describe precisely the emitted catalog, not candidates.
         try:
@@ -157,7 +171,7 @@ def validate_catalog_response(result, include_scores: bool) -> tuple[dict, list 
         rows = [
             {key: row[key] for key in ("id", "name", "rank", "score")} for row in rows
         ]
-    return output, rows
+    return output, rows, score_kind if valid else DENSE_SCORE
 
 
 def retrieve_prompt(payload: dict) -> dict:
@@ -171,7 +185,7 @@ def retrieve_prompt(payload: dict) -> dict:
         result = retrieve_response(
             base_url, payload.get("prompt", ""), payload.get("cwd", ""), observer.active
         )
-        output, rows = validate_catalog_response(result, observer.active)
+        output, rows, score_kind = validate_catalog_response(result, observer.active)
     except Exception:
         print(
             "MemFlow catalog unavailable; check the service and local helper.",
@@ -180,7 +194,7 @@ def retrieve_prompt(payload: dict) -> dict:
         observer.unavailable(reason="retrieval_failed")
         return {}
     text = output.get("hookSpecificOutput", {}).get("additionalContext", "")
-    observer.catalog(text, rows)
+    observer.catalog(text, rows, score_kind)
     return output
 
 

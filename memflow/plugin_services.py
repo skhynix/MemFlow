@@ -1,7 +1,7 @@
 # Copyright 2026 SK hynix Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Read-only health probes and explicit dense plugin operations."""
+"""Read-only health probes and schema-aware plugin operations."""
 
 from __future__ import annotations
 
@@ -15,8 +15,9 @@ from qdrant_client import QdrantClient
 
 from memflow.bundles import BundleLimits
 from memflow.embedding_limits import EmbeddingInputTooLong, is_input_too_long
-from memflow.manager import MemFlow
+from memflow.manager import HybridSearchConfig, MemFlow
 from memflow.plugin_config import PluginSettings
+from memflow.plugin_sparse import get_model
 from memflow.store import QdrantStore, VectorStore
 
 SERVICE_TIMEOUT = 5.0
@@ -120,33 +121,66 @@ def _inspect_collection(settings: PluginSettings) -> tuple[dict[str, Any], Any]:
             if not client.collection_exists(settings.qdrant_collection):
                 return {"state": "missing", "readable": True, "writable": True}, None
             info = client.get_collection(settings.qdrant_collection)
-            params = info.config.params
-        vectors = params.vectors
-        dense = vectors.get("dense") if isinstance(vectors, dict) else vectors
-        if (
-            dense is None
-            or dense.size != settings.embedding_dimensions
-            or dense.distance != "Cosine"
-        ):
-            return {
-                "state": "incompatible_schema",
-                "readable": False,
-                "writable": False,
-            }, info
-        writable = not params.sparse_vectors and (
-            not isinstance(vectors, dict) or set(vectors) == {"dense"}
-        )
-        return {
-            "state": "ready" if writable else "read_only_schema",
-            "readable": True,
-            "writable": writable,
-        }, info
+        return _schema_health(settings, info), info
     except Exception as exc:
         raise _service_error("Qdrant", exc) from None
 
 
+def _schema_health(settings: PluginSettings, info: Any) -> dict[str, Any]:
+    params = info.config.params
+    vectors = params.vectors
+    dense = vectors.get("dense") if isinstance(vectors, dict) else vectors
+    if (
+        dense is None
+        or dense.size != settings.embedding_dimensions
+        or dense.distance != "Cosine"
+    ):
+        return {"state": "incompatible_schema", "readable": False, "writable": False}
+    sparse = params.sparse_vectors or {}
+    hybrid = (
+        isinstance(vectors, dict)
+        and dense.multivector_config is None
+        and "sparse" in sparse
+        and sparse["sparse"].modifier == "idf"
+    )
+    if settings.search_mode == "hybrid" and not hybrid:
+        return {"state": "hybrid_schema_required", "readable": False, "writable": False}
+    writable = (not isinstance(vectors, dict) or set(vectors) == {"dense"}) and (
+        not sparse or (hybrid and set(sparse) == {"sparse"})
+    )
+    return {
+        "state": "ready" if writable else "read_only_schema",
+        "readable": True,
+        "writable": writable,
+        "search_mode": settings.search_mode,
+        "storage_mode": "hybrid" if hybrid else "dense",
+    }
+
+
+def _require_schema(health: dict[str, Any], *, write: bool) -> None:
+    if health["state"] == "hybrid_schema_required":
+        raise ServiceError(
+            health["state"],
+            "Hybrid search requires named dense and IDF sparse vectors. "
+            "Select dense mode or use a compatible hybrid collection.",
+        )
+    if not health["readable"]:
+        raise ServiceError(
+            health["state"],
+            "Collection schema is incompatible with the selected search mode.",
+        )
+    if write and not health["writable"]:
+        raise ServiceError(
+            "read_only_schema",
+            "Add/sync requires a compatible dense or BM25 hybrid collection.",
+        )
+
+
 def service_status(settings: PluginSettings) -> dict[str, Any]:
-    report: dict[str, Any] = {"configuration": "valid"}
+    report: dict[str, Any] = {
+        "configuration": "valid",
+        "search_mode": settings.search_mode,
+    }
     try:
         report["qdrant"] = collection_health(settings)
     except ServiceError as exc:
@@ -198,7 +232,7 @@ class _PluginStore(QdrantStore):
             query_instruction="",
             emb_max_tokens=settings.embedding_max_tokens,
             provision=provision,
-            create_with_sparse=False,
+            create_with_sparse=settings.search_mode == "hybrid",
             strict_embedding=True,
             max_request_bytes=settings.qdrant_max_request_bytes,
         )
@@ -207,8 +241,20 @@ class _PluginStore(QdrantStore):
         # Reads and sync adopt the schema already checked by the service probe.
         # Add retains a fresh check before provisioning collections or indexes.
         if self._provision:
-            return super()._get_collection_info()
+            info = super()._get_collection_info()
+            if info is None:
+                if self._settings.search_mode == "hybrid":
+                    self._get_sparse_model()
+                return None
+            health = _schema_health(self._settings, info)
+            _require_schema(health, write=True)
+            if health["storage_mode"] == "hybrid":
+                self._get_sparse_model()
+            return info
         return self._collection_info
+
+    def _get_sparse_model(self) -> Any:
+        return get_model()
 
     def _embed_chunk(self, chunk: str, config: dict) -> list[float]:
         return strict_embedding(self._settings, chunk)
@@ -221,15 +267,8 @@ def create_plugin_manager(
     if operation not in {"read", "add", "sync"}:
         raise ValueError("Unknown plugin operation")
     health, info = _inspect_collection(settings)
-    if not health["readable"]:
-        raise ServiceError(
-            "incompatible_schema", "Collection dense schema is incompatible."
-        )
+    _require_schema(health, write=operation != "read")
     if operation != "read":
-        if not health["writable"]:
-            raise ServiceError(
-                "read_only_schema", "Use a separate dense-only collection for add/sync."
-            )
         if operation == "sync" and health["state"] == "missing":
             raise ServiceError("missing", "Sync requires an existing skill collection.")
         strict_embedding(settings, "MemFlow connection diagnostic")
@@ -242,13 +281,17 @@ def create_plugin_manager(
         return MemFlow(
             store=store,
             use_env=False,
-            hybrid_search=False,
+            hybrid_search=settings.search_mode == "hybrid",
+            hybrid_config=HybridSearchConfig(),
             rerank=False,
             bundle_limits=BundleLimits(
                 settings.skill_max_bytes, settings.skill_max_files
             ),
         )
-    except Exception:
+    except Exception as exc:
+        # QdrantStore wraps errors from its fresh pre-provisioning schema probe.
+        if isinstance(exc.__cause__, ServiceError):
+            raise exc.__cause__ from None
         raise ServiceError(
             "unavailable", "MemFlow skill store is unavailable."
         ) from None

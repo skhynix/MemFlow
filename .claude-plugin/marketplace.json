@@ -139,7 +139,7 @@
         "qdrant_collection": {
           "type": "string",
           "title": "Collection",
-          "description": "Dense skill collection shared across projects.",
+          "description": "Skill collection shared across projects.",
           "default": "memflow_skills"
         },
         "qdrant_api_key": {
@@ -155,6 +155,12 @@
           "title": "Embedding API base URL",
           "description": "OpenAI-compatible base URL; MemFlow appends /embeddings.",
           "required": true
+        },
+        "search_mode": {
+          "type": "string",
+          "title": "Search mode",
+          "description": "Use dense or hybrid retrieval. Hybrid requires a named dense vector and an IDF sparse vector.",
+          "default": "dense"
         },
         "embedding_model": {
           "type": "string",

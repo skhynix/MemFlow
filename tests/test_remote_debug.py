@@ -32,11 +32,12 @@ def response(envelope):
         [{"id": "wrong", "name": "A", "rank": 1, "score": 0.8}],
         [{"id": "a", "name": "A", "rank": 1, "score": float("nan")}],
         [{"id": "a", "name": "A", "rank": 1, "score": True}],
+        [{**SKILLS[0], "score_kind": ["bad"]}],
         [],
     ],
 )
 def test_invalid_optional_metadata_preserves_catalog(skills):
-    output, rows = remote.validate_catalog_response(
+    output, rows, _ = remote.validate_catalog_response(
         response({"hook_output": OUTPUT, "skills": skills}), True
     )
     assert output == OUTPUT and rows is None

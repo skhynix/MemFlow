@@ -74,7 +74,8 @@ def skill_search_text(record: SkillRecord) -> str:
 
 @dataclass
 class SearchResult:
-    """A skill retrieved from search with its relevance score."""
+    """A skill and its retrieval score. Only scores from RRF set rrf_fused."""
 
     skill: SkillRecord
     score: float
+    rrf_fused: bool = False

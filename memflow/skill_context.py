@@ -73,6 +73,7 @@ class SkillCandidate:
     trust_mode: str
     trust_state: str
     warnings: tuple[str, ...]
+    rrf_fused: bool = False
 
 
 @dataclass(frozen=True)
@@ -135,12 +136,10 @@ class SkillPolicy:
         return int(self.retrieval.get("candidate_k", 20))
 
     def min_score(self) -> float:
-        """Absolute-similarity gate in dense mode; top-relative under hybrid.
+        """Apply the threshold to the score returned by retrieval.
 
-        With hybrid search enabled the scores coming out of ``store.search``
-        are RRF scores rescaled to the top hit (1.0), so this threshold means
-        "fraction of the best hit" rather than a cosine floor — a query
-        unrelated to every skill still passes its top candidate through.
+        RRF scores are relative to the top hit (1.0). Dense scores retain
+        their original scale, including hybrid queries with no BM25 terms.
         """
         return float(self.retrieval.get("min_score", 0.2))
 
@@ -183,6 +182,7 @@ class SkillPolicy:
             trust_mode=trust_mode if trust_mode == "instruction" else "data",
             trust_state=trust_state,
             warnings=warnings,
+            rrf_fused=result.rrf_fused,
         )
 
     def dedupe_key(self, record: SkillRecord) -> str:

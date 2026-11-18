@@ -19,6 +19,7 @@
         "MEMFLOW_PLUGIN_QDRANT_COLLECTION": "${user_config.qdrant_collection}",
         "MEMFLOW_PLUGIN_QDRANT_API_KEY": "${user_config.qdrant_api_key}",
         "MEMFLOW_PLUGIN_EMBEDDING_BASE_URL": "${user_config.embedding_base_url}",
+        "MEMFLOW_PLUGIN_SEARCH_MODE": "${user_config.search_mode}",
         "MEMFLOW_PLUGIN_EMBEDDING_MODEL": "${user_config.embedding_model}",
         "MEMFLOW_PLUGIN_EMBEDDING_DIMENSIONS": "${user_config.embedding_dimensions}",
         "MEMFLOW_PLUGIN_EMBEDDING_MAX_TOKENS": "${user_config.embedding_max_tokens}",

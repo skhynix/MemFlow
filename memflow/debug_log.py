@@ -18,7 +18,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
-SCORE_KIND = "dense_cosine_similarity"
+DENSE_SCORE = "dense_cosine_similarity"
+HYBRID_SCORE = "hybrid_retrieval_score"
 LOCK_SECONDS = 0.2
 
 
@@ -153,9 +154,13 @@ def append(record: dict) -> None:
         diagnostic("observation could not be saved")
 
 
-def rendered_metadata(skills) -> list[dict]:
+def rendered_metadata(skills) -> tuple[list[dict], str]:
     from memflow.skill_context import selected_skill_metadata
 
+    # One catalog contains results from a single query and scoring path.
+    score_kind = (
+        HYBRID_SCORE if skills and skills[0].candidate.rrf_fused else DENSE_SCORE
+    )
     rows = []
     for rank, skill in enumerate(skills, 1):
         metadata = selected_skill_metadata(skill)
@@ -167,7 +172,7 @@ def rendered_metadata(skills) -> list[dict]:
                 "score": metadata["score"],
             }
         )
-    return rows
+    return rows, score_kind
 
 
 def finite_score(value) -> bool:
@@ -243,13 +248,15 @@ class Observer:
                 tool_use_id=self._id("tool_use_id"),
             )
 
-    def catalog(self, text: str, skills: list | None) -> None:
+    def catalog(
+        self, text: str, skills: list | None, score_kind: str = DENSE_SCORE
+    ) -> None:
         complete = valid_skills(skills)
         self.event(
             "catalog",
             text=text,
             skills=skills if complete else [],
-            score_kind=SCORE_KIND,
+            score_kind=score_kind,
             metadata_complete=complete,
         )
 

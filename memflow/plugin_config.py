@@ -70,6 +70,12 @@ class PluginSettings:
     skill_max_files: int = DEFAULT_MAX_FILES
     qdrant_max_request_bytes: int = DEFAULT_REQUEST_BYTES
 
+    search_mode: str = "dense"
+
+    def __post_init__(self) -> None:
+        if self.search_mode not in ("dense", "hybrid"):
+            raise ConfigurationError("search_mode must be dense or hybrid.")
+
     @classmethod
     def from_values(cls, values: Mapping[str, str]) -> PluginSettings:
         collection = values.get("qdrant_collection", "memflow_skills")
@@ -114,6 +120,7 @@ class PluginSettings:
             embedding_base_url=_url(values, "embedding_base_url"),
             embedding_model=_required(values, "embedding_model"),
             embedding_dimensions=dimensions,
+            search_mode=values.get("search_mode", "dense"),
             **keys,
             **limits,
         )

@@ -29,7 +29,16 @@ URL = os.environ.get("MEMFLOW_TEST_QDRANT_URL")
 pytestmark = pytest.mark.skipif(not URL, reason="requires isolated HTTP Qdrant")
 
 
-def test_stdio_bundle_delivery_and_source_independence(tmp_path):
+@pytest.mark.parametrize("mode", ["dense", "hybrid"])
+def test_stdio_bundle_delivery_and_source_independence(tmp_path, monkeypatch, mode):
+    from memflow.claude_hook import run_hook
+    from memflow.mcp_server import sync_skill
+    from memflow.plugin_config import PluginSettings
+    from memflow.plugin_sparse import prepare_model
+    from memflow.remote_server import RemoteSettings, create_server
+
+    if mode == "hybrid":
+        prepare_model()
     source = tmp_path / "source"
     source.mkdir()
     original_markdown = (
@@ -48,7 +57,11 @@ def test_stdio_bundle_delivery_and_source_independence(tmp_path):
         def do_POST(self):
             request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
             embedded.append(request["input"])
-            body = json.dumps({"data": [{"embedding": [1.0, 0.5, 0.0]}]}).encode()
+            # Orthogonal queries separate the dense threshold from top-relative fusion.
+            vector = (
+                [0, 0, 1] if request["input"] in ("unrelated", "the") else [1, 0.5, 0]
+            )
+            body = json.dumps({"data": [{"embedding": vector}]}).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -66,6 +79,7 @@ def test_stdio_bundle_delivery_and_source_independence(tmp_path):
         "MEMFLOW_PLUGIN_INITIAL_CWD": str(tmp_path),
         "CLAUDE_PROJECT_DIR": str(tmp_path),
         "MEMFLOW_PLUGIN_QDRANT_URL": URL,
+        "MEMFLOW_PLUGIN_SEARCH_MODE": mode,
         "MEMFLOW_PLUGIN_QDRANT_COLLECTION": collection,
         "MEMFLOW_PLUGIN_EMBEDDING_BASE_URL": f"http://127.0.0.1:{http.server_port}/v1",
         "MEMFLOW_PLUGIN_EMBEDDING_MODEL": "fixture",
@@ -114,6 +128,19 @@ def test_stdio_bundle_delivery_and_source_independence(tmp_path):
                 rejected = await session.call_tool("add_skill", {"path": str(source)})
                 assert rejected.isError
                 (source / "over-limit").unlink()
+                if mode == "hybrid":
+                    before = client.scroll(collection, with_vectors=True)[0][0].vector
+                    assert set(before) == {"dense", "sparse"}
+                    # Same collection, a second client selecting dense retrieval.
+                    for key, value in env.items():
+                        if key.startswith("MEMFLOW_PLUGIN_"):
+                            monkeypatch.setenv(key, value)
+                    monkeypatch.setenv("MEMFLOW_PLUGIN_SEARCH_MODE", "dense")
+                    (source / "SKILL.md").write_bytes(original_markdown + b"Zirconium")
+                    assert sync_skill(skill_id)["event"] == "SYNC_SKILL"
+                    after = client.scroll(collection, with_vectors=True)[0][0].vector
+                    assert after["dense"] == before["dense"]
+                    assert after["sparse"].indices != before["sparse"].indices
                 (source / ".hidden").write_bytes(b"updated dependency\n")
                 updated_markdown = original_markdown + b"Updated: \x00\r\n"
                 (source / "SKILL.md").write_bytes(updated_markdown)
@@ -139,6 +166,55 @@ def test_stdio_bundle_delivery_and_source_independence(tmp_path):
     client = QdrantClient(url=URL, check_compatibility=False)
     try:
         asyncio.run(scenario())
+        for key, value in env.items():
+            if key.startswith("MEMFLOW_PLUGIN_"):
+                monkeypatch.setenv(
+                    key.replace("MEMFLOW_PLUGIN_", "CLAUDE_PLUGIN_OPTION_"), value
+                )
+        hook_config = tmp_path / "hook.json"
+        hook_config.write_text(
+            json.dumps(
+                {
+                    "retrieval": {
+                        "top_k": 1,
+                        "candidate_k": 2,
+                        "min_score": 0.8,
+                        "include_cwd_in_query": False,
+                    }
+                }
+            )
+        )
+        payload = {
+            "hook_event_name": "UserPromptSubmit",
+            "prompt": "Find the fixture",
+            "cwd": str(tmp_path),
+            "session_id": "integration",
+        }
+        remote = create_server(
+            RemoteSettings(
+                backend=PluginSettings.from_environment("hook"),
+                retrieval=json.loads(hook_config.read_text())["retrieval"],
+            )
+        )
+        for prompt, included in (
+            ("Find the fixture", True),
+            ("unrelated", mode == "hybrid"),
+            ("the", False),
+        ):
+            output = run_hook(
+                json.dumps({**payload, "prompt": prompt}),
+                project_root=tmp_path,
+                config_path=hook_config,
+            )
+            assert ("<retrieved_skills>" in output) == included
+            response = asyncio.run(
+                remote.call_tool(
+                    "retrieve_context", {"prompt": prompt, "include_scores": True}
+                )
+            )
+            envelope = json.loads(response[0].text)
+            assert bool(envelope["hook_output"]) == included
+            assert len(envelope["skills"]) == int(included)
         assert roots and all(not root.exists() for root in roots)
         assert all(
             "relative dependency" not in text

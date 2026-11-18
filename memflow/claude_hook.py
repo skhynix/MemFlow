@@ -29,7 +29,7 @@ from memflow.claude_session_state import (
     StateOperationResult,
     resolve_state_dir,
 )
-from memflow.debug_log import Observer, rendered_metadata
+from memflow.debug_log import DENSE_SCORE, Observer, rendered_metadata
 from memflow.plugin_project import (
     DEFAULT_CONFIG_PATH,
     READ_SKILL_TOOL_NAME,
@@ -1253,10 +1253,12 @@ def run_hook(
                 else ""
             )
             try:
-                metadata = rendered_metadata(observation["skills"]) if text else []
+                metadata, score_kind = rendered_metadata(
+                    observation["skills"] if text else ()
+                )
             except Exception:
-                metadata = None
-            observer.catalog(text, metadata)
+                metadata, score_kind = None, DENSE_SCORE
+            observer.catalog(text, metadata, score_kind)
     return output
 
 

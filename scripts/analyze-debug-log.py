@@ -96,10 +96,9 @@ def valid(record) -> bool:
         or not isinstance(record.get("skills"), list)
     ):
         return False
-    if (
-        type(record.get("metadata_complete")) is not bool
-        or record.get("score_kind") != "dense_cosine_similarity"
-    ):
+    if type(record.get("metadata_complete")) is not bool or record.get(
+        "score_kind"
+    ) not in ("dense_cosine_similarity", "hybrid_retrieval_score"):
         return False
     rows = record["skills"]
     return all(
@@ -226,7 +225,8 @@ def render(records: list[dict]) -> str:
                     if not row["text"]:
                         lines.append(f"    Catalog ({plugin}): no catalog emitted")
                         continue
-                    lines.append(f"    Catalog ({plugin}, dense cosine similarity)")
+                    score_label = row["score_kind"].replace("_", " ")
+                    lines.append(f"    Catalog ({plugin}, {score_label})")
                     for skill in row["skills"]:
                         matching_calls = [
                             call
