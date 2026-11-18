@@ -10,7 +10,6 @@ tests/fixtures/skillfeed/. No test touches Qdrant, embeddings, or MemMachine.
 
 from __future__ import annotations
 
-import asyncio
 import json
 import sys
 from pathlib import Path
@@ -27,7 +26,6 @@ from benchmark.skill_feed_bench.adapter import (
     normalize_skillfeed_query,
     normalize_skillfeed_skill,
     query_text_from_task,
-    seed_skillfeed_corpus,
 )
 from benchmark.skill_feed_bench.evaluation import (
     build_flip_report,
@@ -36,7 +34,6 @@ from benchmark.skill_feed_bench.evaluation import (
     evaluate_skillfeed_queries,
 )
 from memflow.models import SearchResult, skill_search_text
-from tests.fakes import FakeSkillStore
 
 FIXTURE = Path(__file__).parent / "fixtures" / "skillfeed" / "test_samples.jsonl"
 
@@ -44,13 +41,6 @@ FIXTURE = Path(__file__).parent / "fixtures" / "skillfeed" / "test_samples.jsonl
 @pytest.fixture
 def samples() -> list[dict]:
     return [json.loads(line) for line in FIXTURE.read_text().splitlines() if line]
-
-
-@pytest.fixture
-def memflow(clean_env):
-    from memflow import MemFlow
-
-    return MemFlow(store=FakeSkillStore(), use_env=False)
 
 
 # --- corpus conversion -------------------------------------------------------
@@ -156,67 +146,6 @@ def test_query_from_incomplete_sample_is_dropped() -> None:
         query_text_from_task({"description": "do it"}, include_core_requirements=True)
         == "do it"
     )
-
-
-# --- corpus seeding ----------------------------------------------------------
-
-
-def test_seed_corpus_then_reuse_and_clear(memflow, tmp_path) -> None:
-    stats = asyncio.run(
-        seed_skillfeed_corpus(
-            memflow,
-            user_id="skillfeed-benchmark",
-            test_jsonl_path=FIXTURE,
-            batch_size=4,
-            use_sync=True,
-        )
-    )
-    assert stats.num_samples == 3
-    assert stats.num_records == 9
-    assert stats.num_deduplicated == 15 - 9  # 3 golds + 12 hard-negative mentions
-    assert stats.num_seeded == 9
-    assert stats.num_partial_bodies == 0
-    assert stats.active_corpus_size == 9
-    assert memflow.store.count(user_id="skillfeed-benchmark") == 9
-
-    # Second run reuses by ID; no duplicate writes.
-    again = asyncio.run(
-        seed_skillfeed_corpus(
-            memflow,
-            user_id="skillfeed-benchmark",
-            test_jsonl_path=FIXTURE,
-            use_sync=True,
-        )
-    )
-    assert again.num_reused == 9
-    assert again.num_seeded == 0
-
-    # Clear removes only corpus IDs, foreign records survive.
-    memflow.store.add(
-        __import__("memflow").SkillRecord(
-            id="foreign", title="keep", content="x", user_id="skillfeed-benchmark"
-        )
-    )
-    cleared = asyncio.run(
-        seed_skillfeed_corpus(
-            memflow,
-            user_id="skillfeed-benchmark",
-            test_jsonl_path=FIXTURE,
-            corpus_mode="gt",
-            clear_existing=True,
-            use_sync=True,
-        )
-    )
-    assert cleared.num_deleted == 3  # only the 3 gold IDs are in scope
-    assert memflow.store.get("foreign") is not None
-    assert cleared.num_seeded == 3
-
-    with pytest.raises(ValueError, match="corpus_mode"):
-        asyncio.run(
-            seed_skillfeed_corpus(
-                memflow, user_id="u", test_jsonl_path=FIXTURE, corpus_mode="nope"
-            )
-        )
 
 
 # --- adapter search wiring ----------------------------------------------------
@@ -543,7 +472,7 @@ def _retrieval_args(**overrides):
         "results_dir": Path("/tmp/unused"),
         "results_filename": None,
         "test_jsonl_path": FIXTURE,
-        "user_id": "skillfeed-benchmark",
+        "corpus_mode": "gt+hardneg",
     }
     base.update(overrides)
     return SimpleNamespace(**base)

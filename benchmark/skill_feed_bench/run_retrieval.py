@@ -26,6 +26,12 @@ Usage:
 
 Any rerank condition requires MEMFLOW_RERANKER_PIPELINE in the environment
 (.env is loaded from the repo root).
+
+Evaluation runs against the shared fingerprint-named benchmark collection
+computed by ``benchmark/preparation.py`` (the same one
+``memflow-bench --suite skillfeed`` uses), seeded by ``run_seeding.py`` or by
+the unified command. The collection must already exist and be complete;
+this script never seeds.
 """
 
 from __future__ import annotations
@@ -41,13 +47,16 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 import argparse  # noqa: E402
+import dataclasses  # noqa: E402
 import json  # noqa: E402
 import os  # noqa: E402
 import time  # noqa: E402
 
 from dotenv import load_dotenv  # noqa: E402
 
+from benchmark import preparation  # noqa: E402
 from benchmark.skill_feed_bench.adapter import (  # noqa: E402
+    DEFAULT_CORPUS_MODE,
     MemFlowSkillFeedAdapter,
     load_skillfeed_queries,
 )
@@ -55,7 +64,6 @@ from benchmark.skill_feed_bench.evaluation import (  # noqa: E402
     build_flip_report,
     evaluate_skillfeed_queries,
 )
-from memflow import MemFlow  # noqa: E402
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 DEFAULT_TEST_JSONL = SCRIPT_DIR / "data" / "SkillFeed" / "test.jsonl"
@@ -113,9 +121,11 @@ def _parse_args() -> argparse.Namespace:
         help=f"Path to SkillFeed test.jsonl (default: {DEFAULT_TEST_JSONL})",
     )
     parser.add_argument(
-        "--user-id",
-        default="skillfeed-benchmark",
-        help="Store user_id the corpus was seeded under (default: skillfeed-benchmark)",
+        "--corpus-mode",
+        choices=("gt+hardneg", "gt"),
+        default=DEFAULT_CORPUS_MODE,
+        help="Which eval-file skills the collection was seeded with (default: "
+        "gt+hardneg); each mode has its own fingerprint-named collection",
     )
     parser.add_argument(
         "--conditions",
@@ -213,16 +223,13 @@ def main() -> None:
     print(f"K values: {k_values}  |  label filter: {args.label_filter or 'none'}")
     print(f"Retrieval base: {args.retrieval_mode}")
 
-    memflow = MemFlow(
-        hybrid_search=False if args.retrieval_mode == "dense" else None,
+    dataset = dataclasses.replace(
+        preparation.ensure_dataset(REPO_ROOT, "skillfeed"),
+        corpus_mode=args.corpus_mode,
+        # Evaluate against this invocation's own eval file.
+        corpus_path=args.test_jsonl_path,
+        queries_path=args.test_jsonl_path,
     )
-
-    corpus_size = memflow.store.count(user_id=args.user_id)
-    if corpus_size == 0:
-        raise SystemExit(
-            f"No skills stored for user_id={args.user_id!r}. Run run_seeding.py first."
-        )
-    print(f"Corpus size: {corpus_size}")
 
     queries = load_skillfeed_queries(
         args.test_jsonl_path,
@@ -234,104 +241,114 @@ def main() -> None:
         raise SystemExit("No eval queries loaded; check --test-jsonl-path.")
     print(f"Queries: {len(queries)}")
 
-    if need_rerank:
-        _probe_reranker(memflow)
+    with preparation.prepared_benchmark(
+        dataset,
+        mode="dense" if args.retrieval_mode == "dense" else None,
+        seed=False,
+    ) as prepared:
+        if need_rerank:
+            _probe_reranker(prepared.memflow)
 
-    adapter = MemFlowSkillFeedAdapter(
-        memflow=memflow,
-        user_id=args.user_id,
-        corpus_size=corpus_size,
-        backend=os.environ.get("MEMFLOW_BACKEND", "qdrant").strip().lower(),
-    )
-
-    args.results_dir.mkdir(parents=True, exist_ok=True)
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-    base_name = args.results_filename or "skillfeed_retrieval"
-
-    results_by_condition: dict[str, list[dict[str, Any]]] = {}
-    for condition in conditions:
-        spec = CONDITIONS[condition]
-        start = time.perf_counter()
-        eval_result = evaluate_skillfeed_queries(
-            adapter,
-            queries,
-            k_values,
-            rerank=spec["rerank"],
+        adapter = MemFlowSkillFeedAdapter(
+            memflow=prepared.memflow,
+            user_id=preparation.USER_ID,
+            corpus_size=prepared.corpus_size,
+            backend="qdrant",
         )
-        elapsed = time.perf_counter() - start
-        results_by_condition[condition] = eval_result.query_results
+        print(f"Collection: {prepared.collection_name}")
+        print(f"Corpus size: {prepared.corpus_size}")
 
-        payload: dict[str, Any] = {
-            "benchmark_name": "skill_feed_bench",
-            "run_mode": "retrieval_evaluation",
-            "condition": condition,
-            "condition_spec": spec,
-            "system_name": adapter.get_system_name(),
-            "system_info": adapter.get_system_info(),
-            "settings": {
-                "test_jsonl_path": str(args.test_jsonl_path),
-                "user_id": args.user_id,
-                "k_values": k_values,
-                "top_k": top_k,
-                "label_filter": args.label_filter,
-                "include_core_requirements": args.include_core_requirements,
-                "retrieval_mode": args.retrieval_mode,
-                "max_queries": args.max_queries,
-                "env_snapshot": {k: os.environ.get(k) for k in _ENV_SNAPSHOT_KEYS},
-            },
-            "corpus_stats": {"corpus_size": corpus_size},
-            "query_bank_stats": {"num_queries_evaluated": len(queries)},
-            "overall_metrics": eval_result.overall_metrics,
-            "label_stratified_metrics": eval_result.label_stratified_metrics,
-            "hard_negative_metrics": eval_result.hard_negative_metrics,
-            "execution_time_seconds": elapsed,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-            "query_results": eval_result.query_results,
-        }
+        args.results_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        base_name = args.results_filename or "skillfeed_retrieval"
 
-        # The reranked condition reports its rank movement against the dense
-        # baseline when both ran in this invocation.
-        baseline = "dense" if condition == "dense_rerank" else None
-        if baseline and baseline in results_by_condition:
-            payload["flip_report"] = build_flip_report(
-                results_by_condition[baseline], eval_result.query_results
+        results_by_condition: dict[str, list[dict[str, Any]]] = {}
+        for condition in conditions:
+            spec = CONDITIONS[condition]
+            start = time.perf_counter()
+            eval_result = evaluate_skillfeed_queries(
+                adapter,
+                queries,
+                k_values,
+                rerank=spec["rerank"],
             )
+            elapsed = time.perf_counter() - start
+            results_by_condition[condition] = eval_result.query_results
 
-        output_path = args.results_dir / f"{base_name}_{stamp}_{condition}.json"
-        output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            payload: dict[str, Any] = {
+                "benchmark_name": "skill_feed_bench",
+                "run_mode": "retrieval_evaluation",
+                "condition": condition,
+                "condition_spec": spec,
+                "system_name": adapter.get_system_name(),
+                "system_info": adapter.get_system_info(),
+                "settings": {
+                    "test_jsonl_path": str(args.test_jsonl_path),
+                    "corpus_mode": args.corpus_mode,
+                    "user_id": preparation.USER_ID,
+                    "k_values": k_values,
+                    "top_k": top_k,
+                    "label_filter": args.label_filter,
+                    "include_core_requirements": args.include_core_requirements,
+                    "retrieval_mode": args.retrieval_mode,
+                    "max_queries": args.max_queries,
+                    "collection_name": prepared.collection_name,
+                    "corpus_fingerprint": prepared.fingerprint,
+                    "env_snapshot": {k: os.environ.get(k) for k in _ENV_SNAPSHOT_KEYS},
+                },
+                "corpus_stats": {"corpus_size": prepared.corpus_size},
+                "query_bank_stats": {"num_queries_evaluated": len(queries)},
+                "overall_metrics": eval_result.overall_metrics,
+                "label_stratified_metrics": eval_result.label_stratified_metrics,
+                "hard_negative_metrics": eval_result.hard_negative_metrics,
+                "execution_time_seconds": elapsed,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "query_results": eval_result.query_results,
+            }
 
-        overall = eval_result.overall_metrics
-        cf = eval_result.label_stratified_metrics.get("persona_counterfactual", {})
-        hard = eval_result.hard_negative_metrics
-        print(f"\n=== SkillFeed Summary [{condition}] ===")
-        print(f"MRR: {overall.get('mrr', 0.0):.4f}")
-        for k in k_values:
-            sk = str(k)
-            print(
-                f"k={k}: Hit={overall.get('hit_at_k', {}).get(sk, 0.0):.4f}  "
-                f"R@k={overall.get('recall_at_k', {}).get(sk, 0.0):.4f}  "
-                f"NDCG={overall.get('ndcg_at_k', {}).get(sk, 0.0):.4f}  "
-                f"HN-sel={hard.get('hard_negative_selected_at_k', {}).get(sk, 0.0):.4f}  "
-                f"HN>gold={hard.get('hard_negative_outranks_gold_at_k', {}).get(sk, 0.0):.4f}"
-            )
-        if cf:
-            print(
-                f"counterfactual subset (n={cf.get('num_queries', 0)}): "
-                f"MRR={cf.get('mrr', 0.0):.4f}  "
-                f"R@{k_values[-1]}="
-                f"{cf.get('recall_at_k', {}).get(str(k_values[-1]), 0.0):.4f}"
-            )
-        if "flip_report" in payload:
-            report = payload["flip_report"]
-            mean = report["mean_rank_delta"]
-            mean_text = f"{mean:+.2f}" if mean is not None else "n/a"
-            print(
-                f"flip vs {baseline}: +{report['num_improved']} improved, "
-                f"-{report['num_regressed']} regressed, "
-                f"mean Δrank={mean_text} "
-                f"(over {report['num_rank_comparable']} rank-comparable)"
-            )
-        print(f"Saved results: {output_path}")
+            # The reranked condition reports its rank movement against the
+            # dense baseline when both ran in this invocation.
+            baseline = "dense" if condition == "dense_rerank" else None
+            if baseline and baseline in results_by_condition:
+                payload["flip_report"] = build_flip_report(
+                    results_by_condition[baseline], eval_result.query_results
+                )
+
+            output_path = args.results_dir / f"{base_name}_{stamp}_{condition}.json"
+            output_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+            overall = eval_result.overall_metrics
+            cf = eval_result.label_stratified_metrics.get("persona_counterfactual", {})
+            hard = eval_result.hard_negative_metrics
+            print(f"\n=== SkillFeed Summary [{condition}] ===")
+            print(f"MRR: {overall.get('mrr', 0.0):.4f}")
+            for k in k_values:
+                sk = str(k)
+                print(
+                    f"k={k}: Hit={overall.get('hit_at_k', {}).get(sk, 0.0):.4f}  "
+                    f"R@k={overall.get('recall_at_k', {}).get(sk, 0.0):.4f}  "
+                    f"NDCG={overall.get('ndcg_at_k', {}).get(sk, 0.0):.4f}  "
+                    f"HN-sel={hard.get('hard_negative_selected_at_k', {}).get(sk, 0.0):.4f}  "
+                    f"HN>gold={hard.get('hard_negative_outranks_gold_at_k', {}).get(sk, 0.0):.4f}"
+                )
+            if cf:
+                print(
+                    f"counterfactual subset (n={cf.get('num_queries', 0)}): "
+                    f"MRR={cf.get('mrr', 0.0):.4f}  "
+                    f"R@{k_values[-1]}="
+                    f"{cf.get('recall_at_k', {}).get(str(k_values[-1]), 0.0):.4f}"
+                )
+            if "flip_report" in payload:
+                report = payload["flip_report"]
+                mean = report["mean_rank_delta"]
+                mean_text = f"{mean:+.2f}" if mean is not None else "n/a"
+                print(
+                    f"flip vs {baseline}: +{report['num_improved']} improved, "
+                    f"-{report['num_regressed']} regressed, "
+                    f"mean Δrank={mean_text} "
+                    f"(over {report['num_rank_comparable']} rank-comparable)"
+                )
+            print(f"Saved results: {output_path}")
 
 
 if __name__ == "__main__":

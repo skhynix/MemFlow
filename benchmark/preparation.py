@@ -54,6 +54,11 @@ class Dataset:
     suite: str
     corpus_path: Path
     queries_path: Path
+    # SkillFeed only: which skills the eval file contributes to the corpus.
+    # The mode is not part of the document config; each mode yields a
+    # distinct record set, and the content digest separates their
+    # collection identities.
+    corpus_mode: str = feed.DEFAULT_CORPUS_MODE
 
 
 @dataclass
@@ -131,7 +136,7 @@ def ensure_dataset(root: Path, suite: str) -> Dataset:
 
 
 def _skillfeed_corpus(
-    corpus_path: Path,
+    corpus_path: Path, corpus_mode: str
 ) -> dict[str, tuple[feed.SkillFeedRecord, bool]]:
     try:
         samples = list(feed.iter_skillfeed_samples(corpus_path))
@@ -141,17 +146,17 @@ def _skillfeed_corpus(
         ) from exc
     if not samples:
         raise PreparationError(f"Empty SkillFeed eval file: {corpus_path}")
-    return feed.collect_corpus_skills(samples, corpus_mode=feed.DEFAULT_CORPUS_MODE)
+    return feed.collect_corpus_skills(samples, corpus_mode=corpus_mode)
 
 
-def _skillfeed_records(corpus_path: Path) -> list[SkillRecord]:
+def _skillfeed_records(corpus_path: Path, corpus_mode: str) -> list[SkillRecord]:
     """Deterministic corpus records in harness order (first occurrence wins).
 
     Bodies are embedded whole; the shared ``VECTOR_EMBEDDING_MAX_TOKENS``
     budget applies inside the SDK exactly as in the other suites.
     """
     records: list[SkillRecord] = []
-    for record, _body_is_full in _skillfeed_corpus(corpus_path).values():
+    for record, _body_is_full in _skillfeed_corpus(corpus_path, corpus_mode).values():
         skill = feed.skillfeed_record_to_skill(record, USER_ID)
         if not skill.content.strip():
             raise PreparationError(f"Corpus record {skill.id!r} has no content.")
@@ -266,7 +271,7 @@ def _validate_skillfeed_gold(dataset: Dataset, corpus_ids: set[str]) -> None:
 
 def _records(dataset: Dataset) -> Iterator[SkillRecord]:
     if dataset.suite == "skillfeed":
-        yield from _skillfeed_records(dataset.corpus_path)
+        yield from _skillfeed_records(dataset.corpus_path, dataset.corpus_mode)
         return
     for raw in _jsonl(dataset.corpus_path):
         key = "id" if dataset.suite == "skillret" else "skill_id"
@@ -448,8 +453,14 @@ def prepared_benchmark(
     mode: str | None = None,
     rebuild: bool = False,
     assume_yes: bool = False,
+    seed: bool = True,
 ) -> Iterator[PreparedBenchmark]:
-    """Hold a local collection lock through evaluation and always close the client."""
+    """Hold a local collection lock through evaluation and always close the client.
+
+    ``seed=False`` makes the context read-only: identity, schema, and
+    ownership still validate, but an incomplete corpus raises instead of
+    paying for embeddings — for harnesses that only evaluate.
+    """
     if mode not in {None, "dense", "hybrid"}:
         raise PreparationError("Search mode must be dense or hybrid.")
     config = _document_config()
@@ -487,6 +498,12 @@ def prepared_benchmark(
                     "Embedding endpoint returned an invalid vector or dimension."
                 )
             exists = store._client.collection_exists(name)
+            if not exists and not seed:
+                raise PreparationError(
+                    f"Collection {name} does not exist; seed it first "
+                    "(run_seeding.py or memflow-bench --suite skillfeed) "
+                    "before evaluating."
+                )
             if exists:
                 _validate_schema(store, config)
                 existing = _existing_ids(store, expected)
@@ -505,6 +522,12 @@ def prepared_benchmark(
                 f"Collection {name}: {len(existing)}/{len(expected)} corpus records ready; {len(missing)} to seed.",
                 flush=True,
             )
+            if missing and not seed:
+                raise PreparationError(
+                    f"Collection {name} is missing {len(missing)} corpus "
+                    "records; seed it first (run_seeding.py or "
+                    "memflow-bench --suite skillfeed) before evaluating."
+                )
             if missing:
                 asyncio.run(_seed_missing(store, dataset, missing))
             if _existing_ids(store, expected) != expected:

@@ -23,26 +23,18 @@ The store filter (``user_id``) stays on the corpus user for every condition.
 from __future__ import annotations
 
 import json
-import os
-from collections import Counter
 from collections.abc import Iterable, Iterator
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from memflow import MemFlow, SkillRecord
 
-SKILLFEED_CORPUS_SOURCE = "https://huggingface.co/datasets/ggotlogg/SkillFeed"
 SKILLFEED_ID_PREFIX = "skillfeed:"
 
 #: Corpus construction modes (see ``collect_corpus_skills``).
 CORPUS_MODES = ("gt+hardneg", "gt")
 DEFAULT_CORPUS_MODE = "gt+hardneg"
-
-# Rough chars-per-token ratio for the char-based token estimate used when
-# truncating long skill bodies before seeding (mirrors skill_ret_bench;
-# err low so the truncation point stays under the embedding server window).
-_CHARS_PER_TOKEN = 3.5
 
 _LABEL_TYPES = ("matched", "persona_counterfactual")
 
@@ -81,40 +73,6 @@ class SkillFeedQuery:
     split_group_id: str = ""
     category: str = "unknown"
     constraints: dict[str, Any] = field(default_factory=dict)
-
-
-@dataclass
-class SkillFeedCorpusStats:
-    """Statistics for corpus reconstruction and seeding."""
-
-    source: str
-    test_jsonl_path: str
-    corpus_mode: str
-    num_samples: int = 0
-    num_skill_mentions: int = 0
-    num_deduplicated: int = 0
-    num_partial_bodies: int = 0
-    num_records: int = 0
-    num_seeded: int = 0
-    num_reused: int = 0
-    num_skipped: int = 0
-    num_seed_skipped: int = 0
-    num_deleted: int = 0
-    num_truncated: int = 0
-    #: Effective truncation ceiling applied to seeded bodies. Recorded
-    #: because it changes what was embedded (the published run used a
-    #: non-default 8000) and results JSONs are meant to be self-describing.
-    max_text_tokens: int = 0
-    category_counts: dict[str, int] = field(default_factory=dict)
-
-    @property
-    def active_corpus_size(self) -> int:
-        return self.num_seeded + self.num_reused
-
-    def to_dict(self) -> dict[str, Any]:
-        payload = asdict(self)
-        payload["active_corpus_size"] = self.active_corpus_size
-        return payload
 
 
 def iter_jsonl_records(path: str | Path) -> Iterator[dict[str, Any]]:
@@ -334,148 +292,6 @@ def load_skillfeed_queries(
         if max_queries is not None and len(queries) >= max_queries:
             break
     return queries
-
-
-def _resolve_max_text_tokens(explicit: int | None) -> int:
-    if explicit is not None:
-        return explicit
-    val = os.getenv("VECTOR_EMBEDDING_MAX_TOKENS")
-    if val:
-        try:
-            return int(val)
-        except ValueError:
-            pass
-    return 8192
-
-
-def _truncate_record_content(
-    record: SkillFeedRecord, max_tokens: int
-) -> tuple[SkillFeedRecord, bool]:
-    max_chars = int(max_tokens * _CHARS_PER_TOKEN)
-    if len(record.content) <= max_chars:
-        return record, False
-    return replace(record, content=record.content[:max_chars]), True
-
-
-def _collect_existing_skill_ids(memflow: MemFlow, user_id: str) -> set[str]:
-    try:
-        return {pid for pid in memflow.store.list_ids(user_id=user_id) if pid}
-    except Exception as exc:
-        raise RuntimeError(
-            "Failed to list existing skills before SkillFeed corpus reuse for "
-            f"user_id={user_id!r}; refusing to seed because duplicate corpus "
-            "IDs could be created. Resolve the list error before rerunning; "
-            "use --clear-existing only for an intentional fresh reseed."
-        ) from exc
-
-
-async def seed_skillfeed_corpus(
-    memflow: MemFlow,
-    user_id: str,
-    test_jsonl_path: str | Path,
-    corpus_mode: str = DEFAULT_CORPUS_MODE,
-    clear_existing: bool = False,
-    batch_size: int = 100,
-    max_workers: int = 12,
-    use_sync: bool = False,
-    max_text_tokens: int | None = None,
-) -> SkillFeedCorpusStats:
-    """Seed the reconstructed SkillFeed corpus into MemFlow."""
-    if corpus_mode not in CORPUS_MODES:
-        raise ValueError(
-            f"corpus_mode must be one of {CORPUS_MODES}, got {corpus_mode!r}"
-        )
-    test_jsonl_path = Path(test_jsonl_path)
-    if not test_jsonl_path.exists():
-        raise FileNotFoundError(f"SkillFeed test.jsonl not found: {test_jsonl_path}")
-
-    stats = SkillFeedCorpusStats(
-        source=SKILLFEED_CORPUS_SOURCE,
-        test_jsonl_path=str(test_jsonl_path),
-        corpus_mode=corpus_mode,
-    )
-    print("\n=== Seeding SkillFeed Benchmark Corpus ===")
-
-    samples = list(iter_skillfeed_samples(test_jsonl_path))
-    stats.num_samples = len(samples)
-    include_hard = corpus_mode == "gt+hardneg"
-
-    mentions = [
-        raw
-        for sample in samples
-        for _, raw in _sample_skills(sample, include_hard_negatives=include_hard)
-    ]
-    stats.num_skill_mentions = len(mentions)
-    corpus = collect_corpus_skills(samples, corpus_mode=corpus_mode)
-    stats.num_records = len(corpus)
-    # Mentions that never became corpus entries: blank IDs (skipped) plus
-    # repeats of an already-seen skill (deduplicated).
-    blank_ids = sum(1 for raw in mentions if not str(raw.get("skill_id", "")).strip())
-    stats.num_skipped += blank_ids
-    stats.num_deduplicated = stats.num_skill_mentions - blank_ids - len(corpus)
-    stats.num_partial_bodies = sum(1 for _, is_full in corpus.values() if not is_full)
-
-    existing_ids: set[str] = set()
-    if clear_existing:
-        # Delete scope spans the WHOLE collection, not just this user: Qdrant
-        # point identity is derived from the record id alone (no user
-        # component) and add is an upsert, so re-seeding corpus ids under a
-        # different user_id would silently re-parent the other user's points.
-        # Reusing ids across users/collection runs is corruption, not a
-        # feature — clear the ids regardless of who owns them now.
-        print("Clearing existing SkillFeed skills...")
-        existing = _collect_existing_skill_ids(memflow, user_id=None)
-        to_delete = sorted(set(corpus) & existing)
-        print(f"  Clearing {len(to_delete)} existing skills...")
-        stats.num_deleted = memflow.store.delete_many(to_delete)
-        print(f"  Deleted {stats.num_deleted} existing skills")
-    else:
-        existing_ids = _collect_existing_skill_ids(memflow, user_id=user_id)
-        print(f"Reusing existing skills by ID ({len(existing_ids)} available)")
-
-    max_tokens = _resolve_max_text_tokens(max_text_tokens)
-    stats.max_text_tokens = max_tokens
-    print("Converting corpus records...")
-
-    categories: Counter[str] = Counter()
-    skills_to_seed: list[SkillRecord] = []
-    for record, _body_is_full in corpus.values():
-        categories[record.category] += 1
-        if not clear_existing and record.id in existing_ids:
-            stats.num_reused += 1
-            continue
-        record, was_truncated = _truncate_record_content(record, max_tokens)
-        if was_truncated:
-            stats.num_truncated += 1
-        skills_to_seed.append(skillfeed_record_to_skill(record, user_id=user_id))
-
-    total = len(skills_to_seed)
-    for offset in range(0, total, batch_size):
-        batch = skills_to_seed[offset : offset + batch_size]
-        result = (
-            memflow.add(skill=batch)
-            if use_sync
-            else await memflow.add_async(skill=batch, max_workers=max_workers)
-        )
-        stats.num_seeded += result.get("num_seeded", 0)
-        # Store-side skips (duplicate ids etc.) are a different failure mode
-        # from blank dataset ids; keep the counters separate.
-        stats.num_seed_skipped += result.get("num_skipped", 0)
-        print(
-            f"\r  Seeded {stats.num_seeded}/{total} ({stats.num_reused} reused)",
-            end="",
-            flush=True,
-        )
-
-    stats.category_counts = dict(sorted(categories.items()))
-    print()
-    print(
-        f"Corpus seeding complete: {stats.num_seeded} seeded, "
-        f"{stats.num_reused} reused, {stats.num_deduplicated} deduplicated "
-        f"({stats.num_skipped} blank ids, {stats.num_seed_skipped} store-skipped, "
-        f"{stats.num_truncated} truncated @ {stats.max_text_tokens} tokens)\n"
-    )
-    return stats
 
 
 class MemFlowSkillFeedAdapter:

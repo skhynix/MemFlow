@@ -3,6 +3,7 @@
 
 """Preparation refuses incomplete data and reuses only compatible collections."""
 
+import dataclasses
 import json
 from types import SimpleNamespace
 
@@ -717,6 +718,34 @@ def test_skillfeed_prepared_flow_seeds_unique_corpus(skillfeed_dataset, backend)
         "skillfeed:beta-hard",
     ]
     assert backend.stores[-1].kwargs["strict_embedding"] is True
+
+
+def test_skillfeed_corpus_mode_narrows_records_and_identity(skillfeed_dataset, config):
+    gt = dataclasses.replace(skillfeed_dataset, corpus_mode="gt")
+    assert [record.id for record in prep._records(gt)] == [
+        "skillfeed:alpha",
+        "skillfeed:beta",
+    ]
+    full_fingerprint, _ = prep._fingerprint(skillfeed_dataset, config)
+    gt_fingerprint, _ = prep._fingerprint(gt, config)
+    assert gt_fingerprint != full_fingerprint
+
+
+def test_read_only_benchmark_requires_seeded_collection(skillfeed_dataset, backend):
+    with pytest.raises(prep.PreparationError, match="does not exist; seed it first"):
+        with prep.prepared_benchmark(skillfeed_dataset, seed=False):
+            pytest.fail("an absent collection must not reach evaluation")
+
+
+def test_read_only_benchmark_reuses_and_never_seeds(skillfeed_dataset, backend):
+    with prep.prepared_benchmark(skillfeed_dataset, mode="hybrid"):
+        pass
+    seeded = len(backend.seeded)
+    with prep.prepared_benchmark(
+        skillfeed_dataset, mode="hybrid", seed=False
+    ) as prepared:
+        assert prepared.corpus_size == 4
+    assert len(backend.seeded) == seeded
 
 
 def test_skillfeed_runner_aborts_on_unusable_queries(tmp_path, monkeypatch):

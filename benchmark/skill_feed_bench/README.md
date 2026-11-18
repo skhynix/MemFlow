@@ -68,7 +68,8 @@ smoke tests only).
 - **Corpus**: each skill becomes a `SkillRecord` with ID
   `skillfeed:<dataset skill_id>` (the ID, not the name, is the join key —
   they differ for ~2% of skills), title=`skill_name`, content=full body,
-  `user_id=<--user-id>` for the whole corpus.
+  `user_id=benchmark` (the preparation framework's fixed benchmark user) for
+  the whole corpus.
 - **Query**: `task.description`, whitespace-normalized (optionally
   `--include-core-requirements` appends the acceptance criteria).
 - **Gold**: exactly one ID per sample → binary qrels by construction.
@@ -91,18 +92,23 @@ Rerank conditions need `MEMFLOW_RERANKER_PIPELINE` plus the provider extra
 ### 1. Seed the corpus
 
 ```bash
-uv run benchmark/skill_feed_bench/run_seeding.py \
-  --user-id skillfeed-benchmark --clear-existing
+uv run benchmark/skill_feed_bench/run_seeding.py --corpus-mode gt+hardneg
 ```
 
-`--clear-existing` deletes the corpus-mode-matching IDs collection-wide
-before reseeding (Qdrant point identity is the record id alone — reusing
-corpus ids under a different user would silently re-parent other users'
-points).
+The seeder is a thin client of `benchmark/preparation.py`: it computes the
+same fingerprint-named collection identity (`memflow_bench_skillfeed_<fp>`)
+as `memflow-bench --suite skillfeed` and seeds, repairs, and completes that
+one collection — a rerun only embeds records the collection is missing, and
+documents are stored whole under the shared
+`VECTOR_EMBEDDING_MAX_TOKENS` budget (default 32,768 tokens) like every
+other suite. Each corpus mode has its own fingerprint-named collection
+(`--corpus-mode gt` is a separate, smaller corpus). `--rebuild`
+(`--yes` to skip the prompt) deletes and re-embeds the collection.
 
-Long bodies are truncated to `--max-text-tokens` (default: the
-`VECTOR_EMBEDDING_MAX_TOKENS` env, else 8192) before embedding, and the
-effective ceiling is recorded in the seeding results JSON.
+Because the corpus is embedded whole, records above ~28.4K characters reach
+the shared embedding server's content-specific stall range — if a seed
+request hangs, that is the known cause (see the project notes on the
+embedding-server hang), not a configuration error.
 
 ### 2. Run the A/B matrix
 
@@ -112,10 +118,13 @@ uv run benchmark/skill_feed_bench/run_retrieval.py \
   --conditions all --k-values 1 5 10
 ```
 
-One results JSON per condition (`…_dense.json`, `…_dense_rerank.json`); when
-both conditions run in the same invocation, the reranked JSON embeds a
-**rank-flip report** (① vs ②). Guards that fail loudly instead of measuring
-a silently degraded pipeline:
+Evaluation runs against the same shared fingerprint-named collection the
+seeder manages (it is read-only: an absent or incomplete collection aborts
+instead of paying for embeddings). One results JSON per condition
+(`…_dense.json`, `…_dense_rerank.json`); when both conditions run in the
+same invocation, the reranked JSON embeds a **rank-flip report** (① vs ②)
+and every JSON records the collection name and corpus fingerprint. Guards
+that fail loudly instead of measuring a silently degraded pipeline:
 
 - rerank conditions without `MEMFLOW_RERANKER_PIPELINE` → refused;
 - a reranker pipeline that fails to build (dead endpoint, bad model name)
@@ -128,6 +137,23 @@ Counterfactual subset only (the ceiling test for query-only retrieval):
 uv run benchmark/skill_feed_bench/run_retrieval.py --conditions all \
   --label-filter persona_counterfactual
 ```
+
+### The unified command
+
+`uv run memflow-bench --suite skillfeed` prepares the identical collection
+(same fingerprint identity, seeded BM25 sparse vectors, `--mode hybrid`
+supported) and runs the same A/B conditions end to end: it always executes
+the dense condition and adds dense+rerank only when
+`MEMFLOW_RERANKER_PIPELINE` is configured (it announces the skip instead of
+duplicating the dense run), writing per-condition results JSONs that match
+the matrix above. Both entry points share the same services and corpus —
+endpoints and settings resolve from the root `.env` and the process
+environment (the standalone scripts let `.env` win over exported variables,
+as the other suites' scripts do, while the unified command follows the SDK
+contract and lets exports win), and all corpus records live under the
+`benchmark` user in the fingerprint-named collection. The standalone
+commands above remain the way to get label filters, custom k values, and
+seeding/evaluation as separate steps.
 
 ## Metrics
 

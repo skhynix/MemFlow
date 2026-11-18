@@ -5,8 +5,9 @@
 
 Data flow (all steps deterministic, no LLM):
 
-1. ``run_seeding.py`` reconstructs the corpus from ``test.jsonl`` via
-   ``seed_skillfeed_corpus``.
+1. ``run_seeding.py`` seeds the corpus reconstructed from ``test.jsonl``
+   through ``benchmark.preparation.prepared_benchmark`` (shared collection,
+   bodies embedded whole under ``VECTOR_EMBEDDING_MAX_TOKENS``).
 2. ``run_retrieval.py`` runs the dense/dense+rerank matrix through
    ``MemFlowSkillFeedAdapter`` and scores it with
    ``evaluate_skillfeed_queries`` (IR metrics + hard-negative penetration +
@@ -17,7 +18,6 @@ Data flow (all steps deterministic, no LLM):
 from .adapter import (
     CORPUS_MODES,
     MemFlowSkillFeedAdapter,
-    SkillFeedCorpusStats,
     SkillFeedQuery,
     SkillFeedRecord,
     collect_corpus_skills,
@@ -26,7 +26,6 @@ from .adapter import (
     normalize_skillfeed_query,
     normalize_skillfeed_skill,
     query_text_from_task,
-    seed_skillfeed_corpus,
     skillfeed_record_to_skill,
 )
 from .evaluation import (
@@ -42,7 +41,6 @@ from .evaluation import (
 __all__ = [
     "CORPUS_MODES",
     "MemFlowSkillFeedAdapter",
-    "SkillFeedCorpusStats",
     "SkillFeedEvaluationResult",
     "SkillFeedQuery",
     "SkillFeedRecord",
@@ -58,6 +56,5 @@ __all__ = [
     "normalize_skillfeed_query",
     "normalize_skillfeed_skill",
     "query_text_from_task",
-    "seed_skillfeed_corpus",
     "skillfeed_record_to_skill",
 ]
