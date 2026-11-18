@@ -5,7 +5,7 @@
 MemFlow — skill retrieval and injection for coding agents.
 """
 
-from memflow.manager import MemFlow
+from memflow.manager import HybridSearchConfig, MemFlow
 from memflow.models import (
     SearchResult,
     SkillRecord,
@@ -36,6 +36,7 @@ from memflow.store import (
 __all__ = [
     # Core
     "MemFlow",
+    "HybridSearchConfig",
     # Models
     "SkillRecord",
     "SearchResult",

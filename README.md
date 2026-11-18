@@ -352,6 +352,9 @@ constructor arguments override the environment. `MemFlow(store=store,
 use_env=False)` uses an injected store; `hybrid_search=False` selects dense retrieval
 and `rerank=False` disables reranking independently. The plugin selects both
 policies and ignores inherited hybrid and reranker configuration.
+For explicit hybrid retrieval, pass `hybrid_search=True` and
+`hybrid_config=HybridSearchConfig()` to use SDK tuning defaults independently
+of environment variables. Omitting `hybrid_config` retains SDK environment tuning.
 `QdrantStore(provision=False)` reads schemas without creating collections or
 indexes; ordinary Python construction retains provisioning by default. Explicit
 `strict_embedding=True` rejects fallback embeddings without changing the default

@@ -7,9 +7,10 @@ from __future__ import annotations
 
 import copy
 import logging
+import math
 import os
 import threading
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,40 @@ from memflow.store import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class HybridSearchConfig:
+    """Explicit retrieval settings, independent of inherited environment values."""
+
+    sparse_top_k: int = 200
+    dense_top_k: int = 200
+    rrf_top_k: int = 100
+    rrf_k: int = 60
+    weights: tuple[float, float] = (0.6, 0.4)
+
+    def __post_init__(self) -> None:
+        for value in (self.sparse_top_k, self.dense_top_k, self.rrf_top_k, self.rrf_k):
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ValueError(
+                    "Hybrid candidate counts and rrf_k must be positive integers"
+                )
+        try:
+            valid_weights = (
+                isinstance(self.weights, (tuple, list))
+                and len(self.weights) == 2
+                and all(
+                    not isinstance(w, bool) and math.isfinite(w) and w >= 0
+                    for w in self.weights
+                )
+                and any(self.weights)
+            )
+        except (TypeError, ValueError, OverflowError):
+            valid_weights = False
+        if not valid_weights:
+            raise ValueError(
+                "Hybrid weights must be two finite nonnegative values with a positive sum"
+            )
 
 
 def _env_int(name: str, default: int, minimum: int | None = None) -> int:
@@ -176,6 +211,7 @@ class MemFlow:
         hybrid_search: bool | None = None,
         rerank: bool = True,
         bundle_limits: BundleLimits | None = None,
+        hybrid_config: HybridSearchConfig | None = None,
     ) -> None:
         if use_env:
             _load_env_file()
@@ -202,7 +238,13 @@ class MemFlow:
             else hybrid_search
         )
         # An explicit dense policy must not parse unrelated inherited tuning.
-        if hybrid_search is not False:
+        if hybrid_config is not None:
+            self._hybrid_sparse_search_top_k = hybrid_config.sparse_top_k
+            self._hybrid_dense_search_top_k = hybrid_config.dense_top_k
+            self._hybrid_rrf_top_k = hybrid_config.rrf_top_k
+            self._hybrid_rrf_k = hybrid_config.rrf_k
+            self._hybrid_rrf_weights_parsed = hybrid_config.weights
+        elif hybrid_search is not False:
             self._hybrid_sparse_search_top_k = _env_int(
                 "MEMFLOW_HYBRID_SPARSE_SEARCH_TOP_K", 200, minimum=1
             )

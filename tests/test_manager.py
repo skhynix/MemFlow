@@ -10,6 +10,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from memflow import HybridSearchConfig
 from memflow.manager import MemFlow, _load_env_file
 from memflow.models import SearchResult, SkillRecord
 from tests.fakes import FakeSkillStore
@@ -492,6 +493,35 @@ class TestLoadEnvFile:
 class TestMemFlowHybridSearch:
     """Tests for MemFlow hybrid search routing and env config."""
 
+    @pytest.mark.parametrize(
+        "weights",
+        [
+            None,
+            0.5,
+            "12",
+            (1,),
+            (1, 2, 3),
+            ("0.6", 0.4),
+            (1, None),
+            (True, 0),
+            (0, 0),
+            (-1, 2),
+            (float("nan"), 1),
+            (1, float("inf")),
+            (10**400, 1),
+        ],
+    )
+    def test_invalid_explicit_weights_raise_value_error(self, weights):
+        with pytest.raises(ValueError) as exc:
+            HybridSearchConfig(weights=weights)
+        assert str(exc.value) == (
+            "Hybrid weights must be two finite nonnegative values with a positive sum"
+        )
+
+    @pytest.mark.parametrize("weights", [(0, 1), (1.5, 0), [0.2, 0.8]])
+    def test_valid_explicit_weights_preserve_order_and_values(self, weights):
+        assert tuple(HybridSearchConfig(weights=weights).weights) == tuple(weights)
+
     def test_single_query_routes_to_hybrid_when_enabled(self, clean_env):
         """Enabled + hybrid-capable store → single query uses search_hybrid."""
         os.environ["MEMFLOW_HYBRID_SEARCH_ENABLED"] = "on"
@@ -507,6 +537,41 @@ class TestMemFlowHybridSearch:
         kwargs = store.search_hybrid.call_args.kwargs
         assert kwargs["mode"] == "hybrid"
         assert kwargs["rrf_top_k"] >= 3  # never under-sized vs top_k
+
+    @pytest.mark.parametrize("explicit", [False, True])
+    def test_tuning_source_and_requested_depth(self, clean_env, monkeypatch, explicit):
+        for field in (
+            "SPARSE_SEARCH_TOP_K",
+            "DENSE_SEARCH_TOP_K",
+            "RRF_TOP_K",
+            "RRF_K",
+        ):
+            monkeypatch.setenv("MEMFLOW_HYBRID_" + field, "17")
+        monkeypatch.setenv("MEMFLOW_HYBRID_RRF_WEIGHTS", "0.1,0.9")
+        store = MagicMock()
+        store.supports_hybrid = True
+        manager = MemFlow(
+            store=store,
+            use_env=False,
+            hybrid_search=True,
+            rerank=False,
+            hybrid_config=HybridSearchConfig() if explicit else None,
+        )
+        for count in (3, 123):
+            manager.search("release", top_k=count)
+            store.search_hybrid.assert_called_with(
+                query="release",
+                user_id=None,
+                kind="skill",
+                mode="hybrid",
+                rrf_top_k=max(count, 100 if explicit else 17),
+                sparse_top_k=200 if explicit else 17,
+                dense_top_k=200 if explicit else 17,
+                rrf_k=60 if explicit else 17,
+                rrf_weights=(0.6, 0.4) if explicit else (0.1, 0.9),
+            )
+        assert store.search_hybrid.call_count == 2
+        store.search.assert_not_called()
 
     def test_batch_query_uses_dense_even_when_enabled(self, clean_env):
         """Batch (list) queries always go through the dense store.search path."""
