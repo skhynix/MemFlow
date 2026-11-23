@@ -38,6 +38,9 @@ jobs:
   plugin-install:
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    strategy:
+      matrix:
+        plugin: [memflow, memflow-local]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -45,5 +48,6 @@ jobs:
         run: >-
           uv run --isolated --no-project --no-config --no-env-file
           --managed-python --python 3.12 python scripts/check-plugin-install.py
+          --plugin ${{ matrix.plugin }}
       - name: Check plugin manifests and invocation contracts
         run: uv run --locked pytest -q tests/test_plugin_package.py

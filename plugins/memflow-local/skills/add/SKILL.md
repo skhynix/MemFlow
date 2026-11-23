@@ -6,7 +6,7 @@ disable-model-invocation: true
 user-invocable: true
 ---
 
-Use `mcp__plugin_memflow_memflow__add_skill` for the explicitly requested source.
+Use `mcp__plugin_memflow-local_memflow__add_skill` for the explicitly requested source.
 Pass the path and any explicit user ID or trust selection as structured tool
 arguments. Relative paths belong to the current session project. Preserve the
 default trust state when the user did not select one; never infer trusted status.

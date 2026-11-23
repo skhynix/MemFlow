@@ -1,0 +1,27 @@
+{
+  "host": "127.0.0.1",
+  "port": 8000,
+  "allowed_hosts": ["127.0.0.1", "127.0.0.1:*", "localhost", "localhost:*", "memflow.example.internal"],
+  "allowed_origins": ["http://127.0.0.1:*", "http://localhost:*", "https://memflow.example.internal"],
+  "backend": {
+    "qdrant_url": "http://127.0.0.1:6333",
+    "qdrant_collection": "memflow_skills",
+    "embedding_base_url": "http://127.0.0.1:8081/v1",
+    "embedding_model": "your-embedding-model",
+    "embedding_dimensions": 384
+  },
+  "retrieval_timeout_seconds": 2,
+  "request_timeout_seconds": 10,
+  "max_backend_workers": 40,
+  "retrieval": {
+    "candidate_k": 20,
+    "top_k": 3,
+    "min_score": 0.2,
+    "include_cwd_in_query": true
+  },
+  "rendering": {
+    "max_chars": 6000,
+    "hard_max_chars": 10000,
+    "max_chars_per_skill": 3000
+  }
+}

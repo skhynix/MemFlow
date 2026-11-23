@@ -7,8 +7,267 @@
     {
       "name": "memflow",
       "source": "./",
-      "version": "0.1.0",
-      "description": "Retrieve stored skills and manage them explicitly from Claude Code."
+      "version": "0.2.0",
+      "description": "Retrieve shared skills from a central MemFlow service.",
+      "author": {
+        "name": "SK hynix"
+      },
+      "homepage": "https://github.com/skhynix/MemFlow",
+      "repository": "https://github.com/skhynix/MemFlow",
+      "license": "Apache-2.0",
+      "mcpServers": "./plugins/memflow/mcp.json",
+      "userConfig": {
+        "service_url": {
+          "type": "string",
+          "title": "MemFlow service base URL",
+          "description": "HTTP(S) service base URL, without a trailing slash. MCP and bundle downloads use this address.",
+          "required": true
+        },
+        "install_system_certs": {
+          "type": "boolean",
+          "title": "Use system certificates during installation",
+          "description": "Use operating system certificates for runtime installation downloads. Does not change service TLS verification.",
+          "default": false
+        }
+      },
+      "strict": false,
+      "skills": [
+        "./plugins/memflow/skills"
+      ],
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "mcp_tool",
+                "server": "plugin:memflow:memflow",
+                "tool": "retrieve_context",
+                "input": {
+                  "prompt": "${prompt}",
+                  "cwd": "${cwd}"
+                },
+                "timeout": 5
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "matcher": "startup|resume",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile remote --event startup",
+                "timeout": 600
+              }
+            ]
+          },
+          {
+            "matcher": "clear|compact",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile remote",
+                "timeout": 10
+              }
+            ]
+          }
+        ],
+        "PostToolUse": [
+          {
+            "matcher": "^mcp__plugin_memflow_memflow__read_skill$",
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile remote --event restore",
+                "timeout": 30
+              }
+            ]
+          }
+        ],
+        "SessionEnd": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile remote",
+                "timeout": 10
+              }
+            ]
+          }
+        ]
+      }
+    },
+    {
+      "name": "memflow-local",
+      "source": "./",
+      "version": "0.2.0",
+      "description": "Retrieve and manage skills through a local stdio MCP server.",
+      "author": {
+        "name": "SK hynix"
+      },
+      "homepage": "https://github.com/skhynix/MemFlow",
+      "repository": "https://github.com/skhynix/MemFlow",
+      "license": "Apache-2.0",
+      "mcpServers": "./plugins/memflow-local/mcp.json",
+      "userConfig": {
+        "install_system_certs": {
+          "type": "boolean",
+          "title": "Use system certificates during installation",
+          "description": "Use the operating system's trusted certificates for runtime downloads, including corporate CAs already installed there. Does not change Qdrant or embedding connections.",
+          "default": false
+        },
+        "qdrant_url": {
+          "type": "string",
+          "title": "Qdrant URL",
+          "description": "Existing Qdrant HTTP(S) endpoint.",
+          "required": true
+        },
+        "qdrant_collection": {
+          "type": "string",
+          "title": "Collection",
+          "description": "Dense skill collection shared across projects.",
+          "default": "memflow_skills"
+        },
+        "qdrant_api_key": {
+          "type": "string",
+          "title": "Qdrant API key",
+          "description": "Leave empty for unauthenticated Qdrant.",
+          "required": false,
+          "sensitive": true,
+          "default": ""
+        },
+        "embedding_base_url": {
+          "type": "string",
+          "title": "Embedding API base URL",
+          "description": "OpenAI-compatible base URL; MemFlow appends /embeddings.",
+          "required": true
+        },
+        "embedding_model": {
+          "type": "string",
+          "title": "Embedding model",
+          "description": "Model served by the endpoint. A model change requires a fresh collection and re-import.",
+          "required": true
+        },
+        "embedding_dimensions": {
+          "type": "number",
+          "title": "Embedding dimensions",
+          "description": "Positive integer output dimension.",
+          "required": true,
+          "min": 1
+        },
+        "embedding_max_tokens": {
+          "type": "number",
+          "title": "Maximum embedding input tokens",
+          "description": "Positive integer input budget. Long inputs use a prefix; a lower endpoint limit triggers a shorter-prefix retry.",
+          "required": false,
+          "default": 32768,
+          "min": 1
+        },
+        "embedding_api_key": {
+          "type": "string",
+          "title": "Embedding API key",
+          "description": "Leave empty to omit the Authorization header.",
+          "required": false,
+          "sensitive": true,
+          "default": ""
+        },
+        "skill_max_bytes": {
+          "type": "number",
+          "title": "Maximum source bytes per skill",
+          "description": "Includes SKILL.md; reject the whole skill when exceeded.",
+          "default": 10485760,
+          "min": 1
+        },
+        "skill_max_files": {
+          "type": "number",
+          "title": "Maximum files per skill",
+          "description": "Includes SKILL.md; directories do not count.",
+          "default": 1000,
+          "min": 1
+        },
+        "qdrant_max_request_bytes": {
+          "type": "number",
+          "title": "Maximum serialized Qdrant request bytes",
+          "description": "Client budget including Base64, metadata and vectors. Match your deployment limit; the server may reject smaller requests.",
+          "default": 33554432,
+          "min": 1
+        }
+      },
+      "strict": false,
+      "skills": [
+        "./plugins/memflow-local/skills"
+      ],
+      "hooks": {
+        "UserPromptSubmit": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile local",
+                "timeout": 10
+              }
+            ]
+          }
+        ],
+        "SessionStart": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile local --event startup",
+                "timeout": 600
+              }
+            ],
+            "matcher": "startup"
+          },
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile local",
+                "timeout": 10
+              }
+            ],
+            "matcher": "resume|clear|compact"
+          }
+        ],
+        "SessionEnd": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile local",
+                "timeout": 10
+              }
+            ]
+          }
+        ],
+        "PostToolUse": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile local",
+                "timeout": 10
+              }
+            ],
+            "matcher": "^mcp__plugin_memflow-local_memflow__read_skill$"
+          }
+        ],
+        "PostToolUseFailure": [
+          {
+            "hooks": [
+              {
+                "type": "command",
+                "command": "sh \"$CLAUDE_PLUGIN_ROOT/scripts/plugin-runtime.sh\" hook --profile local",
+                "timeout": 10
+              }
+            ],
+            "matcher": "^mcp__plugin_memflow-local_memflow__read_skill$"
+          }
+        ]
+      }
     }
   ],
   "metadata": {

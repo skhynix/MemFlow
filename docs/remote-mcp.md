@@ -1,0 +1,312 @@
+# Central MemFlow service and Claude plugins
+
+MemFlow 0.2.0 provides the `memflow` and `memflow-local` Claude plugins.
+The `memflow` plugin connects directly to a central Streamable HTTP MCP service.
+The service owns retrieval and backend configuration. Ordinary users configure
+one service URL and an optional runtime-installation certificate setting.
+`memflow-local` keeps the stdio implementation, including explicit registration
+and synchronization. Enable only one plugin in a Claude execution.
+
+## Start the service
+
+Install the repository's pinned uv version, prepare dependencies, and copy the
+[example configuration](../examples/remote-server.json) to an operator-controlled
+file. Set the existing Qdrant URL, collection, embedding endpoint, model and
+vector dimensions. Then run:
+
+```sh
+uv sync --locked
+uv run python -m memflow.remote_server --config /path/to/remote-server.json
+```
+
+The default listen address is `127.0.0.1:8000`. `/mcp` serves MCP and `/bundles`
+serves complete stored bundle JSON. Use a trusted internal network or a reverse
+proxy to expose the service. Configure `host`, `port`, `allowed_hosts` and
+`allowed_origins` for that deployment. Host allowlists include the request's port;
+use `memflow.example.internal:*` for arbitrary ports and a bare hostname for the
+default HTTP or HTTPS port. Both routes enforce these allowlists.
+
+There is no application authentication, per-user authorization, or tenant
+isolation. All connected members can retrieve the shared collection. Network
+access and HTTPS termination belong to the operator. Do not expose this service
+to untrusted clients. If a proxy supplies a path prefix such as `/memflow`, it
+must strip that prefix before forwarding both `/memflow/mcp` and
+`/memflow/bundles`. Users configure the same prefixed base URL for both routes.
+
+Backend credentials, when needed, are `qdrant_api_key` and `embedding_api_key`
+inside `backend`. Keep the config file private. The service reads its explicit
+JSON configuration; it does not load project `.env` files or inspect client
+paths. `cwd` received with a prompt is only optional query text.
+
+The service uses the existing dense retrieval policy and compact catalog
+renderer. `retrieval` sets `candidate_k`, `top_k`, `min_score` and
+`include_cwd_in_query`. `rendering` sets `max_chars`, `hard_max_chars` and
+`max_chars_per_skill`. It searches without a user filter. A retrieval error or
+response deadline returns an empty hook result so the user's turn continues.
+
+`retrieval_timeout_seconds` defaults to 2; other response deadlines default to
+10 through `request_timeout_seconds`. Synchronous backend work runs outside the
+HTTP event loop. A response timeout stops waiting for that operation; its worker
+keeps its capacity slot until its backend work and client cleanup finish.
+`max_backend_workers` defaults to 40 and limits concurrent backend operations
+per service process across all tools and bundle downloads. At capacity, new
+operations fail without accessing the backend; retrieval returns an empty
+catalog so the user's turn continues. Capacity rejections give read and list
+callers a busy message with retry guidance. Status reports `state: "busy"`, and
+bundle downloads return HTTP 503 with `code: "busy"`. These responses describe
+service saturation without claiming that its backend is unhealthy. Backend
+failures and response timeouts retain the unavailable responses. The backend
+adapter retains bounded connection requests. Choose retrieval deadlines below
+the remote plugin's 5-second search-hook budget.
+
+Startup, retrieval, listing, status and reads never provision collections or
+register skills. A missing collection is an empty read result. Populate the
+collection explicitly with `memflow-local` or the Python API before expecting
+search results. The HTTP service exposes only `retrieve_context`, `read_skill`,
+`list_skills` and `status`. Registration, uploads, sync and native catalog
+operations are not remote service APIs.
+
+Changing the embedding model requires an appropriate new collection and explicit
+re-import, even if dimensions match. Dense reads support unnamed vectors or the
+named `dense` vector. As in the local plugin, writes through local management
+require a compatible dense-only cosine collection.
+
+## Install one plugin
+
+Install uv 0.12.24 and Claude Code 2.1.220 or later. In Claude's prompt:
+
+```text
+/plugin marketplace add skhynix/MemFlow
+/plugin install memflow@memflow-plugins
+/plugin configure
+```
+
+Select `memflow` and set `service_url` to the service base URL, for example
+`https://memflow.example.internal`. Omit a trailing slash, credentials, query
+parameters and fragments. The plugin appends `/mcp`; its helper uses `/bundles`
+on the same base. The remote user does not configure Qdrant, an embedding model,
+collection settings, or a project retrieval file.
+
+For local stdio usage, select `memflow-local@memflow-plugins` instead, and configure
+its Qdrant and embedding fields. Commands use `/memflow-local:status`,
+`/memflow-local:add`, `/memflow-local:sync`, `/memflow-local:list` and
+`/memflow-local:catalog`.
+
+Users of the original local `memflow` 0.1.0 plugin should remove that installation
+and install `memflow-local@memflow-plugins` 0.2.0 to retain direct Qdrant access.
+Configure its Qdrant and embedding settings through `/plugin configure`.
+For central service access, select `memflow` 0.2.0 and configure `service_url`.
+Existing plugin settings are not migrated automatically.
+
+Both profiles prepare a private Python 3.12 runtime. Remote startup and resume
+prepare the helper before normal skill use; a read hook never installs it.
+Preparation can take up to 600 seconds. `install_system_certs` opts runtime
+downloads into system certificate roots without disabling TLS verification. It
+does not change service TLS settings. Supported platforms remain Linux
+x86_64/arm64 and macOS arm64. Windows hosts use Linux inside WSL; Intel macOS is
+unsupported.
+
+Both marketplace entries use the repository root as their source. Shared Python
+code, the dependency lock and runtime scripts are maintained once. Each entry
+owns its configuration and inline hooks and explicitly selects its MCP file and
+management skills under `plugins/<name>`. The launcher requires `--profile remote`
+or `--profile local`; the host keeps each plugin's cache and data separate.
+
+Keep the root free of `.claude-plugin/plugin.json` and default component paths
+such as `.mcp.json`, `hooks/hooks.json` and `skills/`: those would override or add
+to both entry definitions. Profile directories contain only their MCP definition
+and management skills. Do not copy Python source or dependency files into them.
+
+After changing runtime inputs, regenerate and validate the shared identity:
+
+```sh
+uv run python scripts/plugin-bootstrap.py identity --root . > plugin-runtime-id.txt
+uv run python scripts/plugin-bootstrap.py check-identity --root .
+uv run pytest -q tests/test_plugin_package.py tests/test_plugin_runtime.py
+```
+
+For development, register the checkout as a local marketplace in an isolated
+Claude configuration, then install the selected entry. For example, from the
+repository root:
+
+```sh
+CLAUDE_CONFIG_DIR=/tmp/memflow-dev claude plugin marketplace add .
+CLAUDE_CONFIG_DIR=/tmp/memflow-dev claude plugin install memflow@memflow-plugins
+CLAUDE_CONFIG_DIR=/tmp/memflow-dev claude
+```
+
+Configure its service URL through `/plugin configure`. Use a fresh temporary
+configuration directory when testing an independent installation. Loading the
+root with `--plugin-dir` does not select the entry's settings or hooks. A local
+marketplace can load in place; the host verification script separately checks
+Git installation into independent caches.
+
+The installed cache can include repository tests and documentation. Both profiles
+install the full MemFlow Python dependency set. Selective distribution files and
+remote-only dependencies are separate packaging choices.
+
+## Skill selection and local files
+
+1. The native `UserPromptSubmit` MCP hook requests a compact catalog. Bodies and
+   bundles are absent from this catalog and from `list_skills`.
+2. Claude selects an exact ID and calls
+   `mcp__plugin_memflow_memflow__read_skill`.
+3. The raw result says `requires_local_restore`. It contains download metadata,
+   not a usable local path. The matching synchronous command hook downloads and
+   validates the stored bundle, then restores it in a fresh owned directory.
+4. The hook replaces the model-visible result with `id`, `name`, `content`,
+   `trust_mode`, `skill_root` and `bundle_digest`. `content` is the complete stored
+   `SKILL.md`; `skill_root` is an absolute path on the client machine.
+5. Claude reads supporting files with native Read and executes scripts only
+   through a separate permitted tool call. Restoration never executes code.
+
+Hidden files, binary bytes, executable flags and empty directories are preserved.
+A new read always creates a new directory. Modified local files are not reused or
+uploaded. The helper limits a download to 64 MiB of decoded HTTP response bytes,
+uses a 10-second transfer deadline and a 20-second restoration budget inside the
+30-second command hook. A daemon transfer thread keeps DNS, response headers and
+trailers within the caller's wait budget even when no body bytes arrive. A timeout
+returns failure without restoring files, and the one-shot helper exits without
+waiting for the transfer thread. It rejects redirects and server-selected
+external URLs.
+A changed bundle between read and download requires a new read rather than
+combining different versions. Missing, blocked, corrupt or bundle-less records
+never produce a ready path.
+
+Parallel reads in one execution serialize bundle validation, file writes and
+history updates. Lock waiting uses the time remaining in the same 20-second
+budget, including time already spent downloading. If that wait expires, the
+hook returns `local_restore_failed` with `failure_reason: "lock_timeout"` and
+retry guidance; prior files and history remain intact. Exit cleanup has a
+separate 1-second lock wait within its 10-second host hook limit.
+
+| Event | Files | Local history |
+| --- | --- | --- |
+| Successful restoration | New directory | Record ID, name and timestamp |
+| Compaction | Retain | Bounded reread guidance for historical IDs |
+| Clear | Retain before and after clear | Reset the old conversation's history |
+| Normal exit | Delete this execution's directories | Keep metadata for resume |
+| Resume | Read relevant skills again | Explain expired paths and list historical IDs |
+
+Remote state lives under `CLAUDE_PLUGIN_DATA`, separately from the central
+service. Execution ownership uses Claude's `CLAUDE_PID` plus process-start
+identity, independently of the changing conversation `session_id`. Concurrent
+Claude executions do not delete each other's directories. Resume guidance does
+not download historical skills or count as a reread, and must not replay
+completed work. Save lasting outputs in your project, outside restored roots.
+
+A restoration record proves local restoration succeeded, not that the model
+received or used its output. If a hook times out, the original pending response
+can remain visible. Do not treat it as a completed read. Forced termination,
+missed exit hooks and cleanup failures can leave files; automatic reclamation
+and cross-session caching are deferred.
+
+## Diagnostics and explicit native catalog controls
+
+`/memflow:list` lists shared metadata without user or trust filters.
+`/memflow:status` always diagnoses the local runtime, then asks the remote service
+for health if MCP is connected. Runtime readiness and MCP connectivity are
+separate states. `/memflow:status --repair` explicitly retries an incomplete
+runtime installation; it does not change remote settings or stored skills.
+
+| Symptom | Recovery |
+| --- | --- |
+| Local helper unavailable | Wait for startup preparation; after a failed installation run `/memflow:status --repair` |
+| Runtime ready, MCP disconnected | Check the configured base URL and reconnect in `/mcp` |
+| Backend unavailable | Operator checks Qdrant, embedding service and central configuration |
+| Service busy | Retry later; ongoing backend operations still occupy the service's capacity |
+| Local restoration lock timeout | Retry `read_skill` after the other local restoration finishes |
+| No catalog for a prompt | Continue the task; check service health and central retrieval policy |
+| Missing or bundle-less skill | Operator explicitly re-registers the source |
+| Blocked skill | Respect stored governance; restoration cannot bypass it |
+| Failed or timed-out restoration | Diagnose helper and service, then retry `read_skill`; do not use a pending path |
+| Damaged published runtime | Close affected sessions and reinstall the selected plugin |
+
+`/memflow:catalog` inspects native skill visibility using local code even if MCP
+is disconnected. Changes require an explicit mode and scope, such as:
+
+```text
+/memflow:catalog minimize --scope repository
+/memflow:catalog restore --scope repository
+```
+
+Use directory scope only for a non-Git project. The existing per-key restoration
+journal preserves unrelated user edits and survives plugin removal. Restore
+before uninstall, or reinstall and restore afterward. See the README's native
+catalog section for shared-worktree behavior and recovery details.
+
+## Validation
+
+Deterministic tests and installation checks:
+
+```sh
+uv run pytest -q
+uv run ruff check .
+uv run ruff format --check .
+uv run python scripts/plugin-bootstrap.py check-identity --root .
+uv run python scripts/check-plugin-install.py
+uv run python scripts/check-remote-host.py
+```
+
+The host check installs a temporary Git marketplace with the actual Claude
+executable and runs its installed plugins, HTTP MCP,
+restoration hooks, Read and Bash. Model responses and backend search data come
+from a local deterministic fixture. It writes transcripts, hook observations
+and a verification JSON file to an isolated temporary directory and prints that
+path. This does not test real-model selection.
+
+For actual backend integration, point these variables at an isolated disposable
+Qdrant service and a real OpenAI-compatible embedding service:
+
+```sh
+MEMFLOW_TEST_QDRANT_URL=http://127.0.0.1:16333 \
+MEMFLOW_TEST_EMBEDDING_URL=http://127.0.0.1:18081/v1 \
+MEMFLOW_TEST_EMBEDDING_MODEL=BAAI/bge-small-en-v1.5 \
+MEMFLOW_TEST_EMBEDDING_DIMENSIONS=384 \
+uv run pytest -q tests/test_remote_integration.py tests/test_optional_files_integration.py
+```
+
+The remote integration test creates and removes only unique test collections,
+uses actual embedding requests, and checks discovery, exact-ID download, restored
+files, executable use, cleanup and missing-collection non-provisioning. The stdio
+regression uses real Qdrant with deterministic embedding vectors. Keep those two
+evidence types distinct.
+
+Release validation also requires a native check on each supported non-Linux-x86_64
+platform, an authenticated Claude real-model smoke test, and a client on a separate
+machine using the deployed URL. The local fixture run cannot establish those
+results. For the deployment smoke, ask Claude to select an operator-seeded skill
+from its catalog, read a supporting file and run its safe test script; verify that
+both MCP and bundle downloads use the configured client-reachable URL.
+
+Implementation validation on Linux x86_64 with Claude Code 2.1.220:
+
+- Python 3.10 suite: 1,144 passed, with the three opt-in backend tests skipped.
+- Backend capacity remains occupied through timed-out operations and recovers
+  after completion, queued cancellation and failures. Real TCP checks cover
+  slow response headers, body chunks and trailers. An isolated process check
+  verifies that delayed DNS cannot hold the helper open after its deadline.
+- MCP and HTTP checks distinguish capacity rejections from backend failures,
+  retain empty retrieval responses, and verify recovery after capacity is freed.
+- Separate helper processes restore concurrent reads to distinct directories
+  after waiting more than one second. Deadline checks cover download time,
+  lock contention, preservation of prior files and history, and cleanup's
+  independent lock budget. These checks do not exercise Claude's parallel
+  scheduling.
+- Backend checks on 2026-11-12: the remote flow passed against Qdrant 1.18.0 and an actual
+  BGE-small-en-v1.5 model producing 384-dimensional embeddings; both existing
+  Qdrant/stdio regression checks also passed.
+- Deterministic Claude host: cold/warm restoration, download error, corruption,
+  download timeout, hook timeout, retrieval failure and unavailable helper cases
+  passed. Interactive clear, compaction, independent execution ownership, exit
+  cleanup, selective resume guidance, both tool namespaces and actual marketplace
+  Git marketplace installation roots were also checked. Saved remote and local
+  settings reached their own hooks/MCP, and each profile loaded only its own
+  management skills with a separate private runtime.
+- Both profiles passed the installation smoke's default 31-second cold
+  delay and uv-free warm check. Ruff, formatting and shared runtime identity
+  checks passed.
+
+Authenticated real-model selection, a separate client machine, Linux arm64 and
+macOS arm64 were not exercised in this environment. The host fixture and local
+network checks must not be reported as those deployment checks.

@@ -50,7 +50,7 @@ class SkillContextRequest:
     adapter: str
     session_id: str
     transcript_path: str
-    user_id: str
+    user_id: str | None
     project_scope: str
 
 
@@ -304,8 +304,13 @@ class ContextRenderer:
 class CatalogRenderer:
     """Render compact descriptors for skills retrievable through MCP."""
 
-    def __init__(self, config: dict[str, Any]) -> None:
+    def __init__(
+        self, config: dict[str, Any], *, read_skill_tool: str = READ_SKILL_TOOL_NAME
+    ) -> None:
         self.config = config
+        self.opening = _RETRIEVED_SKILLS_OPENING.replace(
+            READ_SKILL_TOOL_NAME, read_skill_tool
+        )
 
     def render(
         self,
@@ -321,7 +326,7 @@ class CatalogRenderer:
         hard_max_chars = int(rendering.get("hard_max_chars", 0))
         per_skill_max = int(rendering.get("max_chars_per_skill", 0))
         budget = min(max_chars, hard_max_chars) if hard_max_chars else max_chars
-        wrapper_chars = len(_RETRIEVED_SKILLS_OPENING) + len(_RETRIEVED_SKILLS_CLOSING)
+        wrapper_chars = len(self.opening) + len(_RETRIEVED_SKILLS_CLOSING)
 
         if top_k <= 0 or budget <= 0 or per_skill_max <= 0 or wrapper_chars > budget:
             return RenderResult("", (), ("render_budget_too_small",))
@@ -370,13 +375,12 @@ class CatalogRenderer:
             return RenderResult("", (), ("render_budget_exceeded",))
         return RenderResult(xml, tuple(selected), tuple(warnings))
 
-    @staticmethod
-    def compose(skills: Sequence[RenderedSkill]) -> str:
+    def compose(self, skills: Sequence[RenderedSkill]) -> str:
         """Compose a previously completed compact catalog subset."""
         if not skills:
             return ""
         return (
-            _RETRIEVED_SKILLS_OPENING
+            self.opening
             + "".join(rendered.xml for rendered in skills)
             + _RETRIEVED_SKILLS_CLOSING
         )

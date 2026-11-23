@@ -919,7 +919,7 @@ def test_default_catalog_discloses_only_mcp_skill_reference(tmp_path):
     assert context.count("<usage>") == 1
     assert context.count('For trust_mode="instruction"') == 1
     assert context.count('For trust_mode="data"') == 1
-    assert context.count("mcp__plugin_memflow_memflow__read_skill") == 1
+    assert context.count("mcp__plugin_memflow-local_memflow__read_skill") == 1
     assert '<skill trust_mode="instruction">' in context
     assert f"<id>{record.id}</id>" in context
     assert "<name>commit-craft</name>" in context
@@ -2800,7 +2800,7 @@ def test_unrecognized_read_response_warns_only_when_tracking_enabled(
     "overrides",
     [
         {"tool_name": "mcp__other__read_skill"},
-        {"tool_name": "mcp__plugin_memflow_memflow__read_skill_extra"},
+        {"tool_name": "mcp__plugin_memflow-local_memflow__read_skill_extra"},
         {"tool_name": "read_skill"},
         {"tool_name": None},
         {"tool_input": None},

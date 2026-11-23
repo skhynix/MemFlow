@@ -21,6 +21,7 @@ from memflow.plugin_services import (
     service_status,
 )
 from memflow.skill_files import SkillDownloads
+from memflow.skill_read import lookup_skill, skill_read_metadata
 
 if TYPE_CHECKING:
     from memflow.manager import MemFlow
@@ -68,42 +69,12 @@ def _get_manager() -> MemFlow | None:
 
 def read_skill_from_store(store: BaseStore, skill_id: str) -> dict[str, str]:
     """Return one complete, non-blocked skill selected by its exact ID."""
-    if not skill_id:
-        raise ValueError("skill_id must not be empty")
-
-    try:
-        record = store.get(skill_id)
-    except Exception:
-        raise RuntimeError("MemFlow skill store is unavailable") from None
-    if record is None or record.id != skill_id:
-        raise ValueError(f"skill not found: {skill_id}")
-    if record.kind != "skill":
-        raise ValueError(f"record is not a skill: {skill_id}")
-
-    skill = record.metadata.get("skill", {})
-    if not isinstance(skill, dict):
-        skill = {}
-    governance = record.metadata.get("governance", {})
-    if not isinstance(governance, dict):
-        governance = {}
-
-    trust_state = str(governance.get("trust_state") or "unknown")
-    stored_mode = str(governance.get("mode") or "data")
-    if trust_state == "blocked" or stored_mode == "blocked":
-        raise PermissionError(f"skill is blocked: {skill_id}")
-
-    if record.bundle is None:
-        raise ValueError(
-            "Skill has no stored file bundle; re-register it from its source."
-        )
+    record = lookup_skill(store, skill_id)
     root = _downloads.restore(record)
     return {
+        **skill_read_metadata(record),
         "skill_root": str(root),
         "bundle_digest": record.bundle["digest"],
-        "id": record.id,
-        "name": str(skill.get("name") or record.title),
-        "trust_mode": "instruction" if stored_mode == "instruction" else "data",
-        "content": record.content,
     }
 
 

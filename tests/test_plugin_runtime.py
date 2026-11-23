@@ -178,6 +178,8 @@ def test_launcher_limits_import_checks_to_startup_and_diagnostics(
             "sh",
             str(root / "scripts/plugin-runtime.sh"),
             mode,
+            "--profile",
+            "local",
             "--root",
             str(root),
             "--data",
@@ -245,6 +247,8 @@ def test_launcher_skips_intel_macos_without_blocking_hooks(
             "/bin/sh",
             str(root / "scripts/plugin-runtime.sh"),
             mode,
+            "--profile",
+            "local",
             "--root",
             str(root),
             "--data",
@@ -470,6 +474,8 @@ def test_preparation_output_stays_off_hook_and_mcp_stdout(
             "sh",
             str(root / "scripts/plugin-runtime.sh"),
             *arguments,
+            "--profile",
+            "local",
             "--root",
             str(root),
             "--data",
@@ -492,6 +498,8 @@ def test_launcher_diagnostics_and_mcp_do_not_prepare_a_cold_runtime(layout):
                 "sh",
                 str(root / "scripts/plugin-runtime.sh"),
                 mode,
+                "--profile",
+                "local",
                 "--root",
                 str(root),
                 "--data",
@@ -605,6 +613,8 @@ def test_saved_certificate_choice_controls_both_install_stages(
             "/bin/sh",
             str(root / "scripts/plugin-runtime.sh"),
             *command,
+            "--profile",
+            "local",
             "--root",
             str(root),
             "--data",
@@ -662,6 +672,8 @@ def test_invalid_certificate_choice_refuses_download_without_evaluation(
             "/bin/sh",
             str(root / "scripts/plugin-runtime.sh"),
             *arguments,
+            "--profile",
+            "local",
             "--root",
             str(root),
             "--data",
@@ -688,3 +700,103 @@ def test_bootstrap_refuses_invalid_internal_certificate_choice(
     monkeypatch.setenv("UV_SYSTEM_CERTS", value)
     with pytest.raises(bootstrap.RuntimeFailure, match="must be boolean"):
         bootstrap.controlled_uv_environment(data, directory)
+
+
+def test_remote_unavailable_helper_replaces_pending_without_install(layout):
+    root, data, _ = layout
+    result = subprocess.run(
+        [
+            "sh",
+            str(root / "scripts/plugin-runtime.sh"),
+            "hook",
+            "--event",
+            "restore",
+            "--profile",
+            "remote",
+            "--root",
+            str(root),
+            "--data",
+            str(data),
+        ],
+        text=True,
+        capture_output=True,
+        timeout=5,
+    )
+    assert result.returncode == 0
+    replacement = json.loads(result.stdout)["hookSpecificOutput"][
+        "updatedMCPToolOutput"
+    ]
+    failure = json.loads(replacement[0]["text"])
+    assert failure["status"] == "local_restore_failed"
+    assert "/memflow:status --repair" in failure["message"]
+    assert "skill_root" not in failure
+    assert not list(data.glob("runtimes/*"))
+
+
+@pytest.mark.parametrize("mode", ["hook", "ensure", "diagnose", "mcp", "catalog"])
+@pytest.mark.parametrize("profile", [None, "", "invalid", "$(touch injected)"])
+def test_launcher_requires_explicit_profile_before_side_effects(layout, mode, profile):
+    root, data, _ = layout
+    result = subprocess.run(
+        [
+            "sh",
+            str(root / "scripts/plugin-runtime.sh"),
+            mode,
+            "--root",
+            str(root),
+            "--data",
+            str(data),
+            *([] if profile is None else ["--profile", profile]),
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 2
+    assert "explicit remote or local profile" in result.stderr
+    assert result.stdout == ""
+    assert not list(data.iterdir())
+    assert not (root / "injected").exists()
+
+
+@pytest.mark.parametrize(
+    "profile,module", [("remote", "remote_client"), ("local", "claude_hook")]
+)
+def test_shared_root_dispatches_hooks_to_selected_profile(
+    layout, tmp_path, profile, module
+):
+    root, _, _ = layout
+    data = tmp_path / profile
+    python = (
+        data
+        / "runtimes"
+        / bootstrap.read_identity(root)
+        / bootstrap.platform_tag()
+        / "venv/bin/python"
+    )
+    python.parent.mkdir(parents=True)
+    python.write_text('#!/bin/sh\nprintf "%s\\n" "$*" >> "$MEMFLOW_TEST_INVOCATIONS"\n')
+    python.chmod(0o755)
+    calls = tmp_path / (profile + "-calls")
+    result = subprocess.run(
+        [
+            "sh",
+            str(root / "scripts/plugin-runtime.sh"),
+            "hook",
+            "--profile",
+            profile,
+            "--root",
+            str(root),
+            "--data",
+            str(data),
+        ],
+        env={"PATH": os.environ["PATH"], "MEMFLOW_TEST_INVOCATIONS": str(calls)},
+        capture_output=True,
+        text=True,
+        timeout=5,
+    )
+    assert result.returncode == 0
+    assert calls.read_text().splitlines()[-1] == (
+        f"-I -m memflow.{module}" + (" hook" if profile == "remote" else "")
+    )
