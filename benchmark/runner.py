@@ -15,6 +15,7 @@ import re
 import sys
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,7 @@ def _parse_args(argv: list[str] | None) -> argparse.Namespace:
         prog="memflow-bench",
         description="Prepare and evaluate SkillRet, then SkillReason (full corpora).",
     )
-    parser.add_argument("--suite", choices=("skillret", "skillreason"))
+    parser.add_argument("--suite", choices=("skillret", "skillreason", "skillfeed"))
     parser.add_argument(
         "--mode",
         choices=("dense", "hybrid"),
@@ -142,7 +143,47 @@ def _safe_diagnostics():
         logging.setLogRecordFactory(previous_factory)
 
 
+@dataclass(frozen=True)
+class _SkillFeedQueryView:
+    """Adapts SkillFeedQuery to the generic runner validation interface."""
+
+    query_id: str
+    query: str
+    relevant_skill_ids: list[str]
+    inner: Any
+
+
 def _load_queries(dataset: Any, sample: int | None, seed: int):
+    if dataset.suite == "skillfeed":
+        from benchmark.skill_feed_bench.adapter import load_skillfeed_queries
+
+        skillfeed_queries = load_skillfeed_queries(dataset.queries_path)
+        total = len(skillfeed_queries)
+        if not total:
+            raise BenchmarkError(
+                "skillfeed: the eval file yielded no usable queries; reinstall test.jsonl."
+            )
+        queries = [
+            _SkillFeedQueryView(
+                query_id=query.sample_id,
+                query=query.query,
+                relevant_skill_ids=query.relevant_skill_ids,
+                inner=query,
+            )
+            for query in skillfeed_queries
+        ]
+        ids = [q.query_id for q in queries]
+        if len(set(ids)) != len(ids):
+            raise BenchmarkError(
+                "skillfeed: eval file contains duplicate sample_id values."
+            )
+        if sample is not None:
+            if sample > total:
+                raise BenchmarkError(
+                    f"skillfeed: --sample {sample} exceeds the {total} available queries."
+                )
+            queries = random.Random(seed).sample(queries, sample)
+        return queries, total
     if dataset.suite == "skillret":
         from benchmark.skill_ret_bench.evaluation import (
             count_query_bank_records as count,
@@ -178,6 +219,145 @@ def _load_queries(dataset: Any, sample: int | None, seed: int):
             )
         queries = random.Random(seed).sample(queries, sample)
     return queries, total
+
+
+def _evaluate_skillfeed(
+    dataset: Any,
+    prepared: Any,
+    queries: list[Any],
+    total: int,
+    args: argparse.Namespace,
+):
+    """Run the SkillFeed A/B conditions (dense, dense+rerank) sequentially.
+
+    The rerank condition requires a configured reranker; the standalone
+    harness fails loudly rather than silently duplicating the dense run, and
+    this path mirrors that contract.
+    """
+    from benchmark.skill_feed_bench import run_retrieval as skillfeed_module
+    from benchmark.skill_feed_bench.adapter import MemFlowSkillFeedAdapter
+    from benchmark.skill_feed_bench.evaluation import (
+        build_flip_report,
+        evaluate_skillfeed_queries,
+    )
+
+    pipeline = (os.environ.get("MEMFLOW_RERANKER_PIPELINE") or "none").strip().lower()
+    rerank_enabled = pipeline not in ("", "none")
+    if not rerank_enabled:
+        print(
+            "skillfeed: MEMFLOW_RERANKER_PIPELINE is unset — running the dense "
+            "condition only (the dense+rerank condition would duplicate dense). "
+            "Configure RERANKER_* settings to run both.",
+            flush=True,
+        )
+    conditions = ["dense", "dense_rerank"] if rerank_enabled else ["dense"]
+    k_values = [1, 5, 10]
+
+    adapter = MemFlowSkillFeedAdapter(
+        memflow=prepared.memflow,
+        user_id="benchmark",
+        corpus_size=prepared.corpus_size,
+        backend="qdrant",
+    )
+    if rerank_enabled:
+        skillfeed_module._probe_reranker(prepared.memflow)
+
+    skillfeed_queries = [query.inner for query in queries]
+    mode = "hybrid" if prepared.memflow._hybrid_search_enabled else "dense"
+    payloads: list[dict[str, Any]] = []
+    results_by_condition: dict[str, list[dict[str, Any]]] = {}
+    for condition in conditions:
+        rerank = condition == "dense_rerank"
+        start = time.perf_counter()
+        result = evaluate_skillfeed_queries(
+            adapter, skillfeed_queries, k_values, rerank=rerank
+        )
+        elapsed = time.perf_counter() - start
+        if len(result.query_results) != len(skillfeed_queries):
+            raise BenchmarkError(
+                f"skillfeed: retrieval returned an incomplete query result set "
+                f"for condition {condition!r}."
+            )
+        results_by_condition[condition] = result.query_results
+        payload: dict[str, Any] = {
+            "benchmark_name": "skill_feed_bench",
+            "run_mode": "retrieval_evaluation",
+            "condition": condition,
+            "condition_spec": {"rerank": rerank},
+            "system_name": adapter.get_system_name(),
+            "system_info": adapter.get_system_info(),
+            "settings": {
+                "user_id": "benchmark",
+                "k_values": k_values,
+                "backend": "qdrant",
+                "sample": args.sample,
+                "seed": args.seed,
+                "query_ids": [q.sample_id for q in skillfeed_queries],
+                "mode": mode,
+                "requested_mode": args.mode,
+                "collection_name": prepared.collection_name,
+                "corpus_fingerprint": prepared.fingerprint,
+                "executed_path": "memflow.search",
+                "query_instruction": prepared.memflow.store._query_instruction,
+                "embedding_model": prepared.memflow.store._emb_model,
+                "env_snapshot": {
+                    key: (None if key.endswith("_API_BASE") else os.environ.get(key))
+                    for key in skillfeed_module._ENV_SNAPSHOT_KEYS
+                },
+            },
+            "corpus_stats": {"corpus_size": prepared.corpus_size},
+            "query_bank_stats": {
+                "num_queries_total": total,
+                "num_queries_evaluated": len(skillfeed_queries),
+            },
+            "overall_metrics": result.overall_metrics,
+            "label_stratified_metrics": result.label_stratified_metrics,
+            "hard_negative_metrics": result.hard_negative_metrics,
+            "execution_time_seconds": elapsed,
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "query_results": result.query_results,
+        }
+        baseline = "dense" if condition == "dense_rerank" else None
+        if baseline and baseline in results_by_condition:
+            payload["flip_report"] = build_flip_report(
+                results_by_condition[baseline], result.query_results
+            )
+        payloads.append(payload)
+
+    def print_summary(payload: dict[str, Any]) -> None:
+        overall = payload["overall_metrics"]
+        cf = payload["label_stratified_metrics"].get("persona_counterfactual", {})
+        hard = payload["hard_negative_metrics"]
+        print(f"\n=== SkillFeed Summary [{payload['condition']}] ===")
+        print(f"MRR: {overall.get('mrr', 0.0):.4f}")
+        for k in k_values:
+            sk = str(k)
+            print(
+                f"k={k}: Hit={overall.get('hit_at_k', {}).get(sk, 0.0):.4f}  "
+                f"R@k={overall.get('recall_at_k', {}).get(sk, 0.0):.4f}  "
+                f"NDCG={overall.get('ndcg_at_k', {}).get(sk, 0.0):.4f}  "
+                f"HN-sel={hard.get('hard_negative_selected_at_k', {}).get(sk, 0.0):.4f}  "
+                f"HN>gold={hard.get('hard_negative_outranks_gold_at_k', {}).get(sk, 0.0):.4f}"
+            )
+        if cf:
+            print(
+                f"counterfactual subset (n={cf.get('num_queries', 0)}): "
+                f"MRR={cf.get('mrr', 0.0):.4f}  "
+                f"R@{k_values[-1]}="
+                f"{cf.get('recall_at_k', {}).get(str(k_values[-1]), 0.0):.4f}"
+            )
+        report = payload.get("flip_report")
+        if report:
+            mean = report["mean_rank_delta"]
+            mean_text = f"{mean:+.2f}" if mean is not None else "n/a"
+            print(
+                f"flip vs dense: +{report['num_improved']} improved, "
+                f"-{report['num_regressed']} regressed, "
+                f"mean Δrank={mean_text} "
+                f"(over {report['num_rank_comparable']} rank-comparable)"
+            )
+
+    return payloads, print_summary
 
 
 def _evaluate(
@@ -286,6 +466,25 @@ def _evaluate(
     return payload, module, k_values
 
 
+def _save_skillfeed_results(root: Path, payloads: list[dict[str, Any]]) -> None:
+    results_dir = root / "results"
+    results_dir.mkdir(exist_ok=True)
+    for payload in payloads:
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        output = (
+            results_dir
+            / f"skillfeed_retrieval_{stamp}_{payload['condition']}_{uuid4().hex[:8]}.json"
+        )
+        temporary = output.with_suffix(".json.tmp")
+        try:
+            temporary.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+            temporary.replace(output)
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+        print(f"Saved results: {output}")
+
+
 def _save_results(
     root: Path, suite: str, payload: dict[str, Any], module: Any, k_values: list[int]
 ):
@@ -358,11 +557,22 @@ def main(argv: list[str] | None = None) -> int:
                     assume_yes=args.yes,
                 ) as prepared:
                     phase = "retrieval"
-                    payload, module, k_values = _evaluate(
-                        dataset, prepared, queries, total, args
-                    )
-                phase = "saving results"
-                _save_results(root, suite, payload, module, k_values)
+                    if suite == "skillfeed":
+                        payloads, print_summary = _evaluate_skillfeed(
+                            dataset, prepared, queries, total, args
+                        )
+                    else:
+                        payload, module, k_values = _evaluate(
+                            dataset, prepared, queries, total, args
+                        )
+                    if suite != "skillfeed":
+                        phase = "saving results"
+                        _save_results(root, suite, payload, module, k_values)
+                    else:
+                        for payload in payloads:
+                            print_summary(payload)
+                        phase = "saving results"
+                        _save_skillfeed_results(root, payloads)
     except BenchmarkError as exc:
         print(f"memflow-bench: {exc}", file=sys.stderr)
         return 1

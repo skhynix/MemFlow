@@ -11,6 +11,7 @@ With Qdrant and an OpenAI-compatible embedding endpoint configured in the root
 uv run memflow-bench
 uv run memflow-bench --suite skillret
 uv run memflow-bench --suite skillreason --mode hybrid
+uv run memflow-bench --suite skillfeed
 uv run memflow-bench --sample 100 --seed 42
 ```
 
@@ -18,6 +19,16 @@ The default runs SkillRet followed by SkillReason with every query. `--sample N`
 selects N queries independently from each selected dataset using a fixed seed
 (42 by default). The full document corpus is always retained. N must be positive
 and cannot exceed the selected query bank's size.
+
+`--suite skillfeed` evaluates SkillFeed on the shared preparation framework.
+Its corpus is reconstructed from the eval file itself (deduplicated by skill
+ID) and seeded whole under the same `VECTOR_EMBEDDING_MAX_TOKENS` budget as
+the other suites — no per-suite cap. Because every document setting is part
+of the collection identity, users with the same embedding endpoint, model,
+and budget converge on one reusable collection instead of reseeding. The run
+always executes the dense condition and adds dense+rerank when
+`MEMFLOW_RERANKER_PIPELINE` is configured (otherwise it says so and runs
+dense alone), writing one results JSON per condition to `results/`.
 
 The command downloads missing datasets, prepares a dedicated Qdrant collection
 for each dataset, evaluates retrieval, and writes the existing JSON results to
@@ -117,6 +128,23 @@ above.
 For detailed instructions, see
 [skill_reason_bench/README.md](skill_reason_bench/README.md).
 
+### `skill_feed_bench` - SkillFeed (personalized routing, A/B 2 conditions)
+
+The `skill_feed_bench` subdirectory evaluates **MemFlow retrieval alone** on
+SkillFeed's counterfactual benchmark: the same task with different user
+constraints flips the gold skill, and 58 of the 77 counterfactual samples
+share one task description with a different-gold twin — so the subset
+measures exactly what query-text-only retrieval (dense and rerank alike)
+cannot decide. Its main output is the dense / +rerank comparison; a
+follow-up change layers memory-augmented conditions on top.
+
+- **Location**: `benchmark/skill_feed_bench/`
+- **Source**: HuggingFace dataset `ggotlogg/SkillFeed` (MIT)
+- **Data shape**: one `test.jsonl` (329 samples) whose embedded full skill
+  bodies reconstruct the 1,270-skill corpus; no separate corpus file needed
+
+For detailed instructions, see [skill_feed_bench/README.md](skill_feed_bench/README.md).
+
 ## Installation
 
 Install the optional plotting dependencies:
@@ -124,12 +152,16 @@ Install the optional plotting dependencies:
 ```bash
 uv sync --extra benchmark
 
-# Install SkillRet data (requires git-lfs); all installs the same dataset.
+# Install SkillRet data (requires git-lfs).
 uv run benchmark/install_benchmark.py skill_ret_bench
+# "all" installs SkillRet + SkillFeed (SkillReason keeps its own downloader).
 uv run benchmark/install_benchmark.py all --commit-hash-skillret <hash>
 
 # SkillReason uses its separate downloader.
 uv run benchmark/skill_reason_bench/download_data.py
+
+# SkillFeed downloads one JSONL over plain HTTPS (no git-lfs).
+uv run benchmark/install_benchmark.py skill_feed_bench
 
 # Plot existing SkillReason results without repeating retrieval.
 uv run --extra benchmark benchmark/skill_reason_bench/plot_recall_curves.py \
@@ -166,6 +198,14 @@ benchmark/
 │   ├── run_seeding.py
 │   ├── run_retrieval.py
 │   └── run_skill_reason.py
+├── skill_feed_bench/             # SkillFeed (personalized routing A/B)
+│   ├── README.md
+│   ├── __init__.py
+│   ├── adapter.py
+│   ├── evaluation.py
+│   ├── run_seeding.py
+│   ├── run_retrieval.py
+│   └── data/                    # Downloaded test.jsonl (gitignored)
 ├── preparation.py              # Data and reusable dense+sparse collections
 └── runner.py                   # Unified development command
 ```

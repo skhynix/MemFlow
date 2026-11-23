@@ -1,7 +1,7 @@
 # Copyright 2026 SK hynix Inc.
 # SPDX-License-Identifier: Apache-2.0
 
-"""The installer manages SkillRet; SkillReason has its own downloader."""
+"""The installer manages SkillRet and SkillFeed; SkillReason has its own downloader."""
 
 import pytest
 
@@ -20,8 +20,18 @@ def test_installer_forwards_skillret_options(monkeypatch, command):
         "install_skill_ret_bench",
         lambda **kwargs: calls.append(kwargs),
     )
+    # "all" now installs SkillFeed too; stub it so the test stays offline.
+    monkeypatch.setattr(
+        install_benchmark,
+        "install_skill_feed_bench",
+        lambda **kwargs: calls.append(("skill_feed", kwargs)),
+    )
     assert install_benchmark.main() == 0
-    assert calls == [{"force": True, "commit_hash": "abc123"}]
+    assert calls[0] == {"force": True, "commit_hash": "abc123"}
+    if command == "all":
+        assert ("skill_feed", {"force": True}) in calls
+    else:
+        assert len(calls) == 1
 
 
 @pytest.mark.parametrize(
