@@ -73,6 +73,85 @@ def test_temporal_links_use_identity_and_display_actual_call_prompt():
     assert "[call call9]" in text and "[call call10]" in text
 
 
+def test_conflicting_prompt_ids_preserve_observations_without_guessing(tmp_path):
+    rows = [
+        event("prompt", 1, prompt="first distinct task"),
+        catalog(2),
+        call(3, "p1"),
+        event("prompt", 4, prompt="second distinct task\x1b[2J"),
+        catalog(5),
+        call(6, "p1", agent_id="worker"),
+    ]
+    path = tmp_path / "session.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    text = analyzer.render(analyzer.load(path))
+    assert "Ambiguous prompt ID [p1]: conflicting prompt observations" in text
+    assert "first distinct task" in text
+    assert "second distinct task\\u001b[2J" in text
+    assert text.count("Catalog (memflow, dense cosine similarity)") == 2
+    assert text.count("ambiguous prompt identity; linking skipped") == 2
+    assert "ambiguous prompt ID [p1] [call call3]" in text
+    assert "ambiguous prompt ID [p1] [agent worker] [call call6]" in text
+    assert "called later" not in text and "no call observed" not in text
+    assert "Prompt 1" not in text
+
+
+def test_same_host_prompt_from_both_plugins_and_retries_stays_one_group(tmp_path):
+    first = event("prompt", 1, prompt="same task")
+    rows = [
+        first,
+        first,
+        catalog(2),
+        event("prompt", 3, prompt="same task", plugin="memflow-local"),
+        catalog(4, plugin="memflow-local"),
+        event("prompt", 5, prompt="same task"),
+        call(6, "p1"),
+        call(7, "p1", plugin="memflow-local"),
+    ]
+    path = tmp_path / "session.jsonl"
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    loaded = analyzer.load(path)
+    assert len(loaded) == len(rows) - 1
+    text = analyzer.render(loaded)
+    assert text.count("same task") == 1
+    assert "Ambiguous" not in text
+    assert text.count("called later -> Prompt 1") == 2
+    assert "[call call6]" in text and "[call call7]" in text
+
+
+def test_ambiguous_calls_are_reported_without_hiding_known_links():
+    rows = [
+        event("prompt", 1, prompt="known task"),
+        catalog(2),
+        event("prompt", 3, "collision", prompt="first task"),
+        call(4, "collision"),
+        event("prompt", 5, "collision", prompt="second task"),
+    ]
+    text = analyzer.render(rows)
+    assert "ambiguous prompt identity; linking skipped" in text
+    assert "no call observed" not in text and "called later" not in text
+    rows += [event("prompt", 6, "known", prompt="later task"), call(7, "known")]
+    text = analyzer.render(rows)
+    assert (
+        "called later -> Prompt 3 [call call7]; "
+        "ambiguous prompt identity; linking skipped"
+    ) in text
+
+
+def test_prompt_id_collision_is_scoped_to_its_session():
+    rows = [
+        event("prompt", 1, prompt="first task"),
+        event("prompt", 2, prompt="second task"),
+        event("prompt", 3, prompt="another session", session_id="other"),
+        catalog(4, session_id="other"),
+        call(5, "p1", session_id="other"),
+    ]
+    text = analyzer.render(rows).split("Session other\n", 1)[1]
+    assert "Prompt 1 [p1]: another session" in text
+    assert "called later -> Prompt 1 [call call5]" in text
+    assert "ambiguous" not in text
+
+
 def test_missing_prompt_ids_never_guess_and_equal_or_earlier_calls_do_not_match():
     rows = [
         event("prompt", 1, None, prompt="same"),

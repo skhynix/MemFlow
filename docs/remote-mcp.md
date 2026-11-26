@@ -195,6 +195,12 @@ preceding catalog remain visible. Empty catalogs, unsupported rendering and
 missing/incomplete observations are shown separately. The analyzer skips damaged
 records, removes duplicate observations and escapes terminal controls without
 changing log files.
+If one host prompt ID has conflicting prompt texts in the same session, the
+report preserves the observations in an ambiguous group. Catalogs and calls
+using that ID are not attributed to a particular prompt or linked to exposures.
+Identical observations from both plugins still share one host prompt group.
+Capture timestamps do not distinguish a retry from a new submission, and reuse
+of both the ID and text cannot be detected from these records alone.
 When a catalog's source identity is unknown, the report says
 `unknown source; linking skipped`. Unknown sources are not treated as equal, and
 read requests remain visible without being linked to those catalog entries.
@@ -203,8 +209,12 @@ A recorded call means the request reached `PreToolUse`, regardless of later
 permission denial or execution failure. Neither successful completion nor actual
 skill use is inferred. Bodies, tool responses, restoration outcomes and
 credentials are excluded. An emitted catalog does not prove the host delivered
-it to the model; another hook or interruption may prevent delivery. A missing
-catalog record does not prove retrieval was empty: logging is best effort.
+it to the model; another hook or interruption may prevent delivery. Logging is
+best effort: an unavailable runtime, an interrupted hook or a write failure can
+omit prompt, catalog and call records. A completely unrecorded prompt does not
+appear in the report, even as a missing observation. A missing catalog record
+does not prove retrieval was empty, and `no call observed` means only that the
+available records contain no matching observed call, not that no call occurred.
 
 Upgrade remote servers and plugins to 0.3.0 together. The 0.2.0 native hook
 response is incompatible with the 0.3.0 command helper. `retrieve_context(prompt,

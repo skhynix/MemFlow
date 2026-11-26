@@ -172,11 +172,22 @@ def render(records: list[dict]) -> str:
                 continue
             prompt_id = row.get("prompt_id")
             if prompt_id and prompt_id in by_id:
+                by_id[prompt_id]["prompts"].append(row)
                 continue
-            group = {"row": row, "number": len(prompts) + 1, "events": []}
+            group = {
+                "row": row,
+                "prompts": [row],
+                "number": len(prompts) + 1,
+                "events": [],
+            }
             prompts.append(group)
             if prompt_id:
                 by_id[prompt_id] = group
+        ambiguous = {
+            prompt_id
+            for prompt_id, group in by_id.items()
+            if len({row["prompt"] for row in group["prompts"]}) > 1
+        }
         unattributed = []
         for row in rows:
             if row["event"] == "prompt":
@@ -186,8 +197,12 @@ def render(records: list[dict]) -> str:
         calls = [row for row in rows if row["event"] == "read_skill_called"]
 
         def label(call):
-            group = by_id.get(call.get("prompt_id"))
-            result = f"Prompt {group['number']}" if group else "unattributed"
+            prompt_id = call.get("prompt_id")
+            group = by_id.get(prompt_id)
+            if prompt_id in ambiguous:
+                result = f"ambiguous prompt ID [{safe(prompt_id)}]"
+            else:
+                result = f"Prompt {group['number']}" if group else "unattributed"
             if call.get("agent_id"):
                 result += f" [agent {safe(call['agent_id'])}]"
             if call.get("tool_use_id"):
@@ -213,7 +228,7 @@ def render(records: list[dict]) -> str:
                         continue
                     lines.append(f"    Catalog ({plugin}, dense cosine similarity)")
                     for skill in row["skills"]:
-                        later = [
+                        matching_calls = [
                             call
                             for call in calls
                             if row.get("source")
@@ -223,13 +238,26 @@ def render(records: list[dict]) -> str:
                             and call["skill_id"] == skill["id"]
                             and timestamp(call) > timestamp(row)
                         ]
+                        later = [
+                            call
+                            for call in matching_calls
+                            if row.get("prompt_id") not in ambiguous
+                            and call.get("prompt_id") not in ambiguous
+                        ]
                         status = (
                             "called later -> "
                             + ", ".join(label(call) for call in later)
                             if later
                             else "no call observed"
                         )
-                        if not row.get("source"):
+                        if row.get("prompt_id") in ambiguous or any(
+                            call.get("prompt_id") in ambiguous
+                            for call in matching_calls
+                        ):
+                            status = (status + "; " if later else "") + (
+                                "ambiguous prompt identity; linking skipped"
+                            )
+                        elif not row.get("source"):
                             status = "unknown source; linking skipped"
                         lines.append(
                             f"      {skill['rank']}. {safe(skill['name'])} [{safe(skill['id'])}] ({skill['score']:.6g})  {status}"
@@ -247,7 +275,20 @@ def render(records: list[dict]) -> str:
                 if row.get("prompt_id")
                 else "missing host prompt ID"
             )
-            lines.append(f"  Prompt {group['number']} [{identity}]: {prompt}")
+            if row.get("prompt_id") in ambiguous:
+                lines.append(
+                    f"  Ambiguous prompt ID [{identity}]: conflicting prompt observations"
+                )
+                for observation in group["prompts"]:
+                    text = safe(observation["prompt"], multiline=True).replace(
+                        "\n", "\n      "
+                    )
+                    lines.append(
+                        f"    Observed prompt ({safe(observation['plugin'])}, "
+                        f"{safe(observation['timestamp'])}): {text}"
+                    )
+            else:
+                lines.append(f"  Prompt {group['number']} [{identity}]: {prompt}")
             if not any(
                 r["event"] in {"catalog", "catalog_unavailable"}
                 for r in group["events"]
