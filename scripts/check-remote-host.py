@@ -9,6 +9,7 @@ and a machine-readable verification report stay in an isolated temporary folder.
 Run: uv run python scripts/check-remote-host.py
 """
 
+import argparse
 import asyncio
 import json
 import os
@@ -55,7 +56,24 @@ def decode_objects(value):
         try:
             parsed = json.loads(value)
         except (ValueError, RecursionError):
-            return
+            # Host annotations follow the JSON value, not strings within it.
+            text = value.lstrip()
+            try:
+                parsed, end = json.JSONDecoder().raw_decode(text)
+            except (ValueError, RecursionError):
+                return
+            remainder = text[end:].strip()
+            if not remainder:
+                return
+            while remainder:
+                if not remainder.startswith("<system-reminder>"):
+                    return
+                body, closed, remainder = remainder[
+                    len("<system-reminder>") :
+                ].partition("</system-reminder>")
+                if not closed or "<system-reminder>" in body:
+                    return
+                remainder = remainder.strip()
         if parsed != value:
             yield from decode_objects(parsed)
 
@@ -553,7 +571,7 @@ def run_case(port, case, resume=None):
         "case-results.jsonl",
         {"case": case, "seconds": round(time.monotonic() - start, 2)},
     )
-    print(case, "completed", flush=True)
+    print(case, "execution completed; verification pending", flush=True)
     rows = [
         json.loads(line) for line in (client / "stdout.jsonl").read_text().splitlines()
     ]
@@ -571,7 +589,7 @@ def run_resume(port, session):
     assert before == after, "Resume downloaded historical skills automatically"
 
 
-def verify():
+def verify(*, system_certs=False):
     requests = records("model-requests.jsonl")
     restores = records("restores.jsonl")
     data_roots = []
@@ -589,7 +607,14 @@ def verify():
             for command in initialization["slash_commands"]
             if command.startswith("memflow")
         } == {f"{name}:{skill}" for skill in skills}
-        assert [plugin["name"] for plugin in initialization["plugins"]] == [name]
+        assert [
+            plugin["name"]
+            for plugin in initialization["plugins"]
+            if not (
+                isinstance(plugin.get("source"), str)
+                and plugin["source"].endswith("@builtin")
+            )
+        ] == [name]
         data = ROOT / "config/plugins/data" / (name + "-memflow-plugins")
         states = list(data.glob("runtimes/*/*/state.json"))
         assert len(states) == 1
@@ -621,6 +646,30 @@ def verify():
         assert ("PROBE_SCRIPT_OK" in last) == ready, case
         assert (ROOT / "runs" / case / "successful-reads.json").exists() == ready, case
         if ready:
+            # Earlier success markers must not hide a failed tool result.
+            for message in messages[-1]["messages"]:
+                content = message.get("content")
+                if not isinstance(content, list):
+                    continue
+                for block in content:
+                    if (
+                        not isinstance(block, dict)
+                        or block.get("type") != "tool_result"
+                    ):
+                        continue
+                    result_content = block.get("content")
+                    if isinstance(result_content, str):
+                        result_content = [{"type": "text", "text": result_content}]
+                    if not isinstance(result_content, list):
+                        continue
+                    for item in result_content:
+                        if not isinstance(item, dict) or item.get("type") != "text":
+                            continue
+                        result = next(decode_objects(item.get("text")), {})
+                        assert result.get("status") not in {
+                            "local_restore_failed",
+                            "requires_local_restore",
+                        }, case
             entry = next(r for r in restores if r["case"] == case)
             assert all(
                 entry[k]
@@ -667,6 +716,7 @@ def verify():
         "model": "deterministic fixture",
         "backend": "fixture store",
         "real_model": False,
+        "install_system_certs": system_certs,
         "cases": summaries,
         "cold_start_ready_before_first_request": True,
         "resume_guidance_without_download": True,
@@ -680,6 +730,7 @@ def verify():
     }
     (ROOT / "verification.json").write_text(json.dumps(report, indent=2) + "\n")
     print(json.dumps(report, indent=2), flush=True)
+    print("All host checks passed; verification.json written", flush=True)
 
 
 def run_lifecycle(port):
@@ -898,7 +949,7 @@ def check_local_namespace(port):
     print("local plugin namespace and saved configuration completed", flush=True)
 
 
-def check_marketplace_installation(port):
+def check_marketplace_installation(port, *, system_certs=False):
     origin = ROOT / "origin"
     origin.mkdir()
     tracked = subprocess.check_output(
@@ -974,6 +1025,8 @@ def check_marketplace_installation(port):
         ],
     ]
     for arguments in commands:
+        if system_certs and arguments[0] == "install":
+            arguments += ["--config", "install_system_certs=true"]
         result = subprocess.run(
             ["claude", "plugin", *arguments],
             env=env,
@@ -1227,7 +1280,7 @@ def verify_debug():
     (ROOT / "debug-verification.json").write_text(json.dumps(checks, indent=2) + "\n")
 
 
-def run():
+def run(*, system_certs=False):
     global ROOT
     ROOT = Path(tempfile.mkdtemp(prefix="memflow-product-host-"))
     os.environ["MEMFLOW_HOST_CHECK_DIR"] = str(ROOT)
@@ -1254,7 +1307,7 @@ def run():
                     break
                 except OSError:
                     time.sleep(0.05)
-            check_marketplace_installation(port)
+            check_marketplace_installation(port, system_certs=system_certs)
             session = run_case(port, "success")
             for case in [
                 "warm",
@@ -1272,7 +1325,7 @@ def run():
             run_case(port, "retrieval_unavailable")
             check_debug_local(port)
             verify_debug()
-            verify()
+            verify(system_certs=system_certs)
         finally:
             service.terminate()
             service.wait(timeout=10)
@@ -1288,4 +1341,11 @@ if __name__ == "__main__":
     elif len(sys.argv) > 1 and sys.argv[1] == "--hook":
         hook()
     else:
-        run()
+        parser = argparse.ArgumentParser(description=__doc__)
+        parser.add_argument(
+            "--system-certs",
+            action="store_true",
+            help="use system certificate roots for both plugins' runtime downloads",
+        )
+        args = parser.parse_args()
+        run(system_certs=args.system_certs)

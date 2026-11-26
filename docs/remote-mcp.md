@@ -348,6 +348,23 @@ from a local deterministic fixture. It writes transcripts, hook observations
 and a verification JSON file to an isolated temporary directory and prints that
 path. This does not test real-model selection.
 
+For a network whose installation certificates are trusted by the operating
+system, enable system certificate roots explicitly for both plugin installations:
+
+```sh
+uv run python scripts/check-remote-host.py --system-certs
+```
+
+This sets the plugins' `install_system_certs` option for runtime downloads;
+ordinary runs keep the default certificate policy. `verification.json` records
+the selected option and the Claude version. The verifier accepts host-added
+reminder blocks after JSON results and excludes built-in plugins from its
+installed-plugin comparison. Other unexpected plugins still fail the check.
+Per-case execution completion is provisional: only the final verification pass
+confirms the expected outcomes. Successful restoration cases require the skill
+body, supporting files, script output, filesystem properties and cleanup;
+`local_restore_failed` is accepted only in the designated failure cases.
+
 For actual backend integration, point these variables at an isolated disposable
 Qdrant service and a real OpenAI-compatible embedding service:
 
